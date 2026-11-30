@@ -5,6 +5,8 @@
 
 #include "Camera/CameraComponent.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "SDTChaseGroupSubsystem.h"
+#include "Engine/World.h"
 
 ASoftDesignTrainingMainCharacter::ASoftDesignTrainingMainCharacter()
 {
@@ -31,13 +33,25 @@ void ASoftDesignTrainingMainCharacter::OnBeginOverlap(UPrimitiveComponent* Overl
     if (ASoftDesignTrainingCharacter* character = Cast<ASoftDesignTrainingCharacter>(OtherActor))
     {
         if (!IsPoweredUp())
+        {
+            if (USDTChaseGroupSubsystem* Group =
+                GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
+            {
+                Group->OnPlayerDeath(GetWorld()->GetTimeSeconds());
+            }
             SetActorLocation(m_StartingPosition);
+        }
     }
 }
 
 void ASoftDesignTrainingMainCharacter::OnCollectPowerUp()
 {
     m_IsPoweredUp = true;
+    if (USDTChaseGroupSubsystem* Group =
+        GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
+    {
+        Group->DissolveGroup(TEXT("power-up"));
+    }
 
     GetMesh()->SetMaterial(0, m_PoweredUpMaterial);
 

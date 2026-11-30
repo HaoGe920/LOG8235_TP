@@ -2,6 +2,7 @@
 
 #include "SDTBaseAIController.h"
 #include "SoftDesignTraining.h"
+#include "BehaviorTree/BehaviorTreeComponent.h"
 
 ASDTBaseAIController::ASDTBaseAIController(const FObjectInitializer& ObjectInitializer)
     :Super(ObjectInitializer)
@@ -15,6 +16,10 @@ void ASDTBaseAIController::Tick(float deltaTime)
 {
     Super::Tick(deltaTime);
 
+    if (Cast<UBehaviorTreeComponent>(GetBrainComponent()))
+        {
+            return;
+        }       
     UpdatePlayerInteraction(deltaTime);
 
     if (m_ReachedTarget)

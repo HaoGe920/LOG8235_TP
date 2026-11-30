@@ -1,0 +1,75 @@
+#include "SDTChaseGroupSubsystem.h"
+
+#include "AIController.h"
+
+void USDTChaseGroupSubsystem::RegisterAgent(AAIController& Controller)
+{
+    const TWeakObjectPtr<AAIController> Member(&Controller);
+    if (Members.Contains(Member))
+    {
+        return;
+    }
+
+    Members.Add(Member);
+    UE_LOG(LogTemp, Log, TEXT("TP3 Groupe | %s inscrit"), *Controller.GetName());
+}
+
+void USDTChaseGroupSubsystem::ReportPlayerSeen(
+    const AAIController& Controller, const FVector& Location, float Now)
+{
+    if (Members.Contains(TWeakObjectPtr<AAIController>(
+            const_cast<AAIController*>(&Controller))))
+    {
+        LastKnownPlayerLocation = Location;
+        LastGroupSightingTime = Now;
+    }
+}
+
+TOptional<FVector> USDTChaseGroupSubsystem::GetRecentPlayerLocation(
+    const AAIController& Controller, float Now) const
+{
+    if (Members.Contains(TWeakObjectPtr<AAIController>(
+            const_cast<AAIController*>(&Controller)))
+        && LastKnownPlayerLocation.IsSet()
+        && Now - LastGroupSightingTime <= 3.f)
+    {
+        return LastKnownPlayerLocation;
+    }
+
+    return {};
+}
+
+void USDTChaseGroupSubsystem::ExpireIfPlayerLost(float Now)
+{
+    if (Members.IsEmpty() || !LastKnownPlayerLocation.IsSet()
+        || Now - LastGroupSightingTime <= 3.f)
+    {
+        return;
+    }
+
+    DissolveGroup(TEXT("joueur perdu"));
+}
+
+void USDTChaseGroupSubsystem::DissolveGroup(const TCHAR* Reason)
+{
+    if (!Members.IsEmpty())
+    {
+        UE_LOG(LogTemp, Log, TEXT("TP3 Groupe | %s | %d membres retires"),
+            Reason, Members.Num());
+    }
+
+    Members.Reset();
+    LastKnownPlayerLocation.Reset();
+    LastGroupSightingTime = 0.f;
+}
+
+void USDTChaseGroupSubsystem::OnPlayerDeath(float Now)
+{
+    LastPlayerDeathTime = Now;
+    DissolveGroup(TEXT("joueur mort"));
+}
+
+bool USDTChaseGroupSubsystem::IsMember(AAIController& Controller) const
+{
+    return Members.Contains(TWeakObjectPtr<AAIController>(&Controller));
+}

@@ -9,6 +9,8 @@
 /**
  * 
  */
+class UBehaviorTree;
+
 UCLASS(ClassGroup = AI, config = Game)
 class SOFTDESIGNTRAINING_API ASDTAIController : public ASDTBaseAIController
 {
@@ -43,6 +45,17 @@ public:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = AI)
     bool Landing = false;
+    
+    virtual void OnPossess(APawn* InPawn) override;
+
+    UPROPERTY(EditDefaultsOnly, Category = "AI")
+    TObjectPtr<UBehaviorTree> AgentBehaviorTree;
+
+    UFUNCTION(BlueprintCallable, Category = "AI")
+    void MoveToRandomCollectible();   
+
+    UPROPERTY(EditAnywhere, Category = "Debug")
+    bool bDrawChaseGroup = true;
 
 protected:
 
@@ -57,7 +70,6 @@ protected:
     void UpdatePlayerInteractionBehavior(const FHitResult& detectionHit, float deltaTime);
     PlayerInteractionBehavior GetCurrentPlayerInteractionBehavior(const FHitResult& hit);
     bool HasLoSOnHit(const FHitResult& hit);
-    void MoveToRandomCollectible();
     void MoveToPlayer();
     void MoveToBestFleeLocation();
     void PlayerInteractionLoSUpdate();
@@ -69,6 +81,7 @@ public:
     void RotateTowards(const FVector& targetLocation);
     void SetActorLocation(const FVector& targetLocation);
     void AIStateInterrupted();
+    void Tick(float DeltaSeconds) override;
 
 private:
     virtual void GoToBestTarget(float deltaTime) override;

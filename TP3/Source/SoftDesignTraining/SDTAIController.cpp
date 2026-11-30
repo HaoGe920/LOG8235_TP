@@ -10,11 +10,47 @@
 //#include "UnrealMathUtility.h"
 #include "SDTUtils.h"
 #include "EngineUtils.h"
+#include "BehaviorTree/BehaviorTree.h"
+#include "SDTChaseGroupSubsystem.h"
 
 ASDTAIController::ASDTAIController(const FObjectInitializer& ObjectInitializer)
     : Super(ObjectInitializer.SetDefaultSubobjectClass<USDTPathFollowingComponent>(TEXT("PathFollowingComponent")))
 {
     m_PlayerInteractionBehavior = PlayerInteractionBehavior_Collect;
+}
+
+void ASDTAIController::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+
+    const APawn* agent = GetPawn();
+    UWorld* world = GetWorld();
+    if (!bDrawChaseGroup || !agent || !world)
+    {
+        return;
+    }
+
+    const USDTChaseGroupSubsystem* group =
+        world->GetSubsystem<USDTChaseGroupSubsystem>();
+
+    if (group && group->IsMember(*this))
+    {
+        const FVector marker = agent->GetActorLocation()
+            + FVector(0.f, 0.f, 130.f);
+
+        DrawDebugSphere(world, marker, 18.f, 8, FColor::Orange,
+            /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 2.f);
+    }
+}
+
+void ASDTAIController::OnPossess(APawn* InPawn)
+{
+    Super::OnPossess(InPawn);
+
+    if (AgentBehaviorTree)
+    {
+        RunBehaviorTree(AgentBehaviorTree);
+    }
 }
 
 void ASDTAIController::GoToBestTarget(float deltaTime)

@@ -8,6 +8,7 @@
 #include "SDTUtils.h"
 #include "DrawDebugHelpers.h"
 #include "SDTCollectible.h"
+#include "SDTChaseGroupSubsystem.h"
 
 
 ASoftDesignTrainingCharacter::ASoftDesignTrainingCharacter()
@@ -47,6 +48,11 @@ void ASoftDesignTrainingCharacter::OnBeginOverlap(UPrimitiveComponent* Overlappe
 
 void ASoftDesignTrainingCharacter::Die()
 {
+    if (USDTChaseGroupSubsystem* Group =
+        GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
+    {
+        Group->OnPlayerDeath(GetWorld()->GetTimeSeconds());
+    }
     SetActorLocation(m_StartingPosition);
 
     if (ASDTAIController* controller = Cast<ASDTAIController>(GetController()))
