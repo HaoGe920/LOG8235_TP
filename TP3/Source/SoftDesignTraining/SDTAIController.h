@@ -6,15 +6,15 @@
 #include "SDTBaseAIController.h"
 #include "SDTAIController.generated.h"
 
-/**
- * 
- */
 class UBehaviorTree;
+class ASDTCollectible;
+class ASDTFleeLocation;
+class USDTChaseGroupSubsystem;
 
 UCLASS(ClassGroup = AI, config = Game)
 class SOFTDESIGNTRAINING_API ASDTAIController : public ASDTBaseAIController
 {
-	GENERATED_BODY()
+    GENERATED_BODY()
 
 public:
     ASDTAIController(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
@@ -45,14 +45,14 @@ public:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = AI)
     bool Landing = false;
-    
+
     virtual void OnPossess(APawn* InPawn) override;
 
     UPROPERTY(EditDefaultsOnly, Category = "AI")
     TObjectPtr<UBehaviorTree> AgentBehaviorTree;
 
     UFUNCTION(BlueprintCallable, Category = "AI")
-    void MoveToRandomCollectible();   
+    void MoveToRandomCollectible();
 
     UPROPERTY(EditAnywhere, Category = "Debug")
     bool bDrawChaseGroup = true;
@@ -88,10 +88,23 @@ private:
     virtual void UpdatePlayerInteraction(float deltaTime) override;
     virtual void ShowNavigationPath() override;
 
-
 protected:
     FVector m_JumpTarget;
     FRotator m_ObstacleAvoidanceRotation;
     FTimerHandle m_PlayerInteractionNoLosTimer;
     PlayerInteractionBehavior m_PlayerInteractionBehavior;
+
+    TWeakObjectPtr<ACharacter>              CachedPlayerCharacter;
+    TWeakObjectPtr<USDTChaseGroupSubsystem> CachedChaseGroupSubsystem;
+    TArray<TWeakObjectPtr<ASDTCollectible>> CachedCollectibles;
+    TArray<TWeakObjectPtr<ASDTFleeLocation>> CachedFleeLocations;
+
+    int32      m_DetectionTickCounter = 0;
+    FHitResult m_LastDetectionHit;
+    bool       m_bHadLoSLastFrame = false;
+
+    void        RefreshCachedLevelActors();
+    ACharacter* GetCachedPlayerCharacter();
+
+    virtual void OnUnPossess() override;
 };

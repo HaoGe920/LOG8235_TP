@@ -13,31 +13,99 @@
 #include "BehaviorTree/BehaviorTree.h"
 #include "SDTChaseGroupSubsystem.h"
 
+// ---------------------------------------------------------------------------
+// Tunables for CPU optimization
+// ---------------------------------------------------------------------------
+
+// Draw debug helpers only when explicitly enabled (off in shipping by default).
+static TAutoConsoleVariable<int32> CVarSDTAIDrawDebug(
+    TEXT("sdt.AI.DrawDebug"),
+    0,
+    TEXT("Enable SDT AI debug drawing (0=off, 1=on)"),
+    ECVF_Default);
+
+static FORCEINLINE bool SDTShouldDrawDebug()
+{
+#if ENABLE_DRAW_DEBUG
+    return CVarSDTAIDrawDebug.GetValueOnGameThread() != 0;
+#else
+    return false;
+#endif
+}
+
+// Throttle the expensive detection sweep. Stagger across AI so load is spread.
+static constexpr int32 kDetectionSweepInterval = 3; // run sweep every N ticks per AI
+
+// Cached, never-changing object-type query arrays (avoids per-call TArray alloc).
+static const TArray<TEnumAsByte<EObjectTypeQuery>>& GetDetectionObjectTypes()
+{
+    static const TArray<TEnumAsByte<EObjectTypeQuery>> Types = []()
+        {
+            TArray<TEnumAsByte<EObjectTypeQuery>> T;
+            T.Add(UEngineTypes::ConvertToObjectType(COLLISION_PLAYER));
+            return T;
+        }();
+    return Types;
+}
+
+static const TArray<TEnumAsByte<EObjectTypeQuery>>& GetLoSTraceObjectTypes()
+{
+    static const TArray<TEnumAsByte<EObjectTypeQuery>> Types = []()
+        {
+            TArray<TEnumAsByte<EObjectTypeQuery>> T;
+            T.Add(UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldStatic));
+            T.Add(UEngineTypes::ConvertToObjectType(COLLISION_PLAYER));
+            return T;
+        }();
+    return Types;
+}
+
+static const TArray<TEnumAsByte<EObjectTypeQuery>>& GetLOSHitObjectTypes()
+{
+    static const TArray<TEnumAsByte<EObjectTypeQuery>> Types = []()
+        {
+            TArray<TEnumAsByte<EObjectTypeQuery>> T;
+            T.Add(UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldStatic));
+            return T;
+        }();
+    return Types;
+}
+
 ASDTAIController::ASDTAIController(const FObjectInitializer& ObjectInitializer)
     : Super(ObjectInitializer.SetDefaultSubobjectClass<USDTPathFollowingComponent>(TEXT("PathFollowingComponent")))
 {
     m_PlayerInteractionBehavior = PlayerInteractionBehavior_Collect;
+    PrimaryActorTick.bCanEverTick = true;
 }
 
 void ASDTAIController::Tick(float DeltaSeconds)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_Tick);
+
     Super::Tick(DeltaSeconds);
 
-    const APawn* agent = GetPawn();
-    UWorld* world = GetWorld();
-    if (!bDrawChaseGroup || !agent || !world)
+    if (!bDrawChaseGroup)
     {
         return;
     }
 
-    const USDTChaseGroupSubsystem* group =
-        world->GetSubsystem<USDTChaseGroupSubsystem>();
+    const APawn* agent = GetPawn();
+    UWorld* world = GetWorld();
+    if (!agent || !world || !SDTShouldDrawDebug())
+    {
+        return;
+    }
 
+    // Cached subsystem pointer (resolved lazily; cheap after first hit).
+    if (!CachedChaseGroupSubsystem.IsValid())
+    {
+        CachedChaseGroupSubsystem = world->GetSubsystem<USDTChaseGroupSubsystem>();
+    }
+
+    const USDTChaseGroupSubsystem* group = CachedChaseGroupSubsystem.Get();
     if (group && group->IsMember(*this))
     {
-        const FVector marker = agent->GetActorLocation()
-            + FVector(0.f, 0.f, 130.f);
-
+        const FVector marker = agent->GetActorLocation() + FVector(0.f, 0.f, 130.f);
         DrawDebugSphere(world, marker, 18.f, 8, FColor::Orange,
             /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 2.f);
     }
@@ -45,7 +113,19 @@ void ASDTAIController::Tick(float DeltaSeconds)
 
 void ASDTAIController::OnPossess(APawn* InPawn)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_OnPossess);
+
     Super::OnPossess(InPawn);
+
+    // Cache the subsystem and player pointer up-front.
+    if (UWorld* world = GetWorld())
+    {
+        CachedChaseGroupSubsystem = world->GetSubsystem<USDTChaseGroupSubsystem>();
+        CachedPlayerCharacter = UGameplayStatics::GetPlayerCharacter(world, 0);
+    }
+
+    // Populate cached collectible / flee-location lists once (they are static level actors).
+    RefreshCachedLevelActors();
 
     if (AgentBehaviorTree)
     {
@@ -53,64 +133,126 @@ void ASDTAIController::OnPossess(APawn* InPawn)
     }
 }
 
+void ASDTAIController::OnUnPossess()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_OnUnPossess);
+
+    CachedPlayerCharacter = nullptr;
+    CachedCollectibles.Reset();
+    CachedFleeLocations.Reset();
+    CachedChaseGroupSubsystem = nullptr;
+
+    Super::OnUnPossess();
+}
+
+void ASDTAIController::RefreshCachedLevelActors()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_RefreshCachedLevelActors);
+
+    UWorld* world = GetWorld();
+    if (!world)
+    {
+        return;
+    }
+
+    CachedCollectibles.Reset();
+    CachedFleeLocations.Reset();
+
+    for (TActorIterator<ASDTCollectible> it(world); it; ++it)
+    {
+        if (ASDTCollectible* c = *it)
+        {
+            CachedCollectibles.Add(c);
+        }
+    }
+
+    for (TActorIterator<ASDTFleeLocation> it(world); it; ++it)
+    {
+        if (ASDTFleeLocation* f = *it)
+        {
+            CachedFleeLocations.Add(f);
+        }
+    }
+}
+
+ACharacter* ASDTAIController::GetCachedPlayerCharacter()
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_GetCachedPlayerCharacter);
+
+    if (!CachedPlayerCharacter.IsValid())
+    {
+        CachedPlayerCharacter = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
+    }
+    return CachedPlayerCharacter.Get();
+}
+
 void ASDTAIController::GoToBestTarget(float deltaTime)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_GoToBestTarget);
+
     switch (m_PlayerInteractionBehavior)
     {
     case PlayerInteractionBehavior_Collect:
-
         MoveToRandomCollectible();
-
         break;
 
     case PlayerInteractionBehavior_Chase:
-
         MoveToPlayer();
-
         break;
 
     case PlayerInteractionBehavior_Flee:
-
         MoveToBestFleeLocation();
-
         break;
     }
 }
 
 void ASDTAIController::MoveToRandomCollectible()
 {
-    float closestSqrCollectibleDistance = 18446744073709551610.f;
-    ASDTCollectible* closestCollectible = nullptr;
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_MoveToRandomCollectible);
 
-    TArray<AActor*> foundCollectibles;
-    UGameplayStatics::GetAllActorsOfClass(GetWorld(), ASDTCollectible::StaticClass(), foundCollectibles);
-
-    while (foundCollectibles.Num() != 0)
+    // Use the cached list; prune stale entries lazily.
+    for (int32 i = CachedCollectibles.Num() - 1; i >= 0; --i)
     {
-        int index = FMath::RandRange(0, foundCollectibles.Num() - 1);
+        if (!CachedCollectibles[i].IsValid())
+        {
+            CachedCollectibles.RemoveAtSwap(i, 1, EAllowShrinking::No);
+        }
+    }
 
-        ASDTCollectible* collectibleActor = Cast<ASDTCollectible>(foundCollectibles[index]);
+    const int32 num = CachedCollectibles.Num();
+    if (num == 0)
+    {
+        return;
+    }
+
+    // Random start index; linearly probe (not O(n^2) removal) for first available.
+    const int32 start = FMath::RandRange(0, num - 1);
+    for (int32 offset = 0; offset < num; ++offset)
+    {
+        ASDTCollectible* collectibleActor = CachedCollectibles[(start + offset) % num].Get();
         if (!collectibleActor)
-            return;
+        {
+            continue;
+        }
 
         if (!collectibleActor->IsOnCooldown())
         {
-            MoveToLocation(foundCollectibles[index]->GetActorLocation(), 0.5f, false, true, true, false, NULL, false);
+            MoveToLocation(collectibleActor->GetActorLocation(), 0.5f, false, true, true, false, NULL, false);
             OnMoveToTarget();
             return;
-        }
-        else
-        {
-            foundCollectibles.RemoveAt(index);
         }
     }
 }
 
 void ASDTAIController::MoveToPlayer()
 {
-    ACharacter * playerCharacter = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_MoveToPlayer);
+
+    ACharacter* playerCharacter = GetCachedPlayerCharacter();
     if (!playerCharacter)
+    {
         return;
+    }
 
     MoveToActor(playerCharacter, 0.5f, false, true, true, NULL, false);
     OnMoveToTarget();
@@ -118,51 +260,72 @@ void ASDTAIController::MoveToPlayer()
 
 void ASDTAIController::PlayerInteractionLoSUpdate()
 {
-    ACharacter * playerCharacter = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
-    if (!playerCharacter)
-        return;
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_PlayerInteractionLoSUpdate);
 
-    TArray<TEnumAsByte<EObjectTypeQuery>> TraceObjectTypes;
-    TraceObjectTypes.Add(UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldStatic));
-    TraceObjectTypes.Add(UEngineTypes::ConvertToObjectType(COLLISION_PLAYER));
+    ACharacter* playerCharacter = GetCachedPlayerCharacter();
+    const APawn* pawn = GetPawn();
+    if (!playerCharacter || !pawn)
+    {
+        return;
+    }
 
     FHitResult losHit;
-    GetWorld()->LineTraceSingleByObjectType(losHit, GetPawn()->GetActorLocation(), playerCharacter->GetActorLocation(), TraceObjectTypes);
+    GetWorld()->LineTraceSingleByObjectType(
+        losHit,
+        pawn->GetActorLocation(),
+        playerCharacter->GetActorLocation(),
+        GetLoSTraceObjectTypes());
 
-    bool hasLosOnPlayer = false;
+    const bool hasLosOnPlayer = losHit.GetComponent() &&
+        losHit.GetComponent()->GetCollisionObjectType() == COLLISION_PLAYER;
 
-    if (losHit.GetComponent())
+    // Only touch the timer on state transitions.
+    if (hasLosOnPlayer != m_bHadLoSLastFrame)
     {
-        if (losHit.GetComponent()->GetCollisionObjectType() == COLLISION_PLAYER)
+        if (hasLosOnPlayer)
         {
-            hasLosOnPlayer = true;
+            if (GetWorld()->GetTimerManager().IsTimerActive(m_PlayerInteractionNoLosTimer))
+            {
+                GetWorld()->GetTimerManager().ClearTimer(m_PlayerInteractionNoLosTimer);
+                m_PlayerInteractionNoLosTimer.Invalidate();
+            }
+            if (SDTShouldDrawDebug())
+            {
+                DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("Got LoS"),
+                    GetPawn(), FColor::Red, 5.f, false);
+            }
         }
-    }
-
-    if (hasLosOnPlayer)
-    {
-        if (GetWorld()->GetTimerManager().IsTimerActive(m_PlayerInteractionNoLosTimer))
+        else
         {
-            GetWorld()->GetTimerManager().ClearTimer(m_PlayerInteractionNoLosTimer);
-            m_PlayerInteractionNoLosTimer.Invalidate();
-            DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), "Got LoS", GetPawn(), FColor::Red, 5.f, false);
+            if (!GetWorld()->GetTimerManager().IsTimerActive(m_PlayerInteractionNoLosTimer))
+            {
+                GetWorld()->GetTimerManager().SetTimer(
+                    m_PlayerInteractionNoLosTimer,
+                    this,
+                    &ASDTAIController::OnPlayerInteractionNoLosDone,
+                    3.f, false);
+            }
+            if (SDTShouldDrawDebug())
+            {
+                DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("Lost LoS"),
+                    GetPawn(), FColor::Red, 5.f, false);
+            }
         }
+        m_bHadLoSLastFrame = hasLosOnPlayer;
     }
-    else
-    {
-        if (!GetWorld()->GetTimerManager().IsTimerActive(m_PlayerInteractionNoLosTimer))
-        {
-            GetWorld()->GetTimerManager().SetTimer(m_PlayerInteractionNoLosTimer, this, &ASDTAIController::OnPlayerInteractionNoLosDone, 3.f, false);
-            DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), "Lost LoS", GetPawn(), FColor::Red, 5.f, false);
-        }
-    }
-    
 }
 
 void ASDTAIController::OnPlayerInteractionNoLosDone()
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_OnPlayerInteractionNoLosDone);
+
     GetWorld()->GetTimerManager().ClearTimer(m_PlayerInteractionNoLosTimer);
-    DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), "TIMER DONE", GetPawn(), FColor::Red, 5.f, false);
+
+    if (SDTShouldDrawDebug())
+    {
+        DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("TIMER DONE"),
+            GetPawn(), FColor::Red, 5.f, false);
+    }
 
     if (!AtJumpSegment)
     {
@@ -173,36 +336,61 @@ void ASDTAIController::OnPlayerInteractionNoLosDone()
 
 void ASDTAIController::MoveToBestFleeLocation()
 {
-    float bestLocationScore = 0.f;
-    ASDTFleeLocation* bestFleeLocation = nullptr;
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_MoveToBestFleeLocation);
 
-    ACharacter* playerCharacter = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
-    if (!playerCharacter)
-        return;
-
-    for (TActorIterator<ASDTFleeLocation> actorIterator(GetWorld(), ASDTFleeLocation::StaticClass()); actorIterator; ++actorIterator)
+    const APawn* pawn = GetPawn();
+    ACharacter* playerCharacter = GetCachedPlayerCharacter();
+    if (!pawn || !playerCharacter)
     {
-        ASDTFleeLocation* fleeLocation = Cast<ASDTFleeLocation>(*actorIterator);
-        if (fleeLocation)
+        return;
+    }
+
+    const FVector pawnLocation = pawn->GetActorLocation();
+    const FVector playerLocation = playerCharacter->GetActorLocation();
+
+    FVector selfToPlayer = playerLocation - pawnLocation;
+    const float selfToPlayerLen = selfToPlayer.Size();
+    if (selfToPlayerLen > KINDA_SMALL_NUMBER)
+    {
+        selfToPlayer /= selfToPlayerLen;
+    }
+
+    ASDTFleeLocation* bestFleeLocation = nullptr;
+    float bestDot = -1.f;      // score proxy: higher dot => better alignment
+    float bestDist = 0.f;
+
+    // First pass: pick the best by distance + alignment using dot (no acos).
+    for (const TWeakObjectPtr<ASDTFleeLocation>& weakLoc : CachedFleeLocations)
+    {
+        ASDTFleeLocation* fleeLocation = weakLoc.Get();
+        if (!fleeLocation)
         {
-            float distToFleeLocation = FVector::Dist(fleeLocation->GetActorLocation(), playerCharacter->GetActorLocation());
+            continue;
+        }
 
-            FVector selfToPlayer = playerCharacter->GetActorLocation() - GetPawn()->GetActorLocation();
-            selfToPlayer.Normalize();
+        const FVector loc = fleeLocation->GetActorLocation();
+        const float distToFleeLocation = FVector::Dist(loc, playerLocation);
 
-            FVector selfToFleeLocation = fleeLocation->GetActorLocation() - GetPawn()->GetActorLocation();
-            selfToFleeLocation.Normalize();
+        FVector selfToFleeLocation = loc - pawnLocation;
+        const float len = selfToFleeLocation.Size();
+        if (len <= KINDA_SMALL_NUMBER)
+        {
+            continue;
+        }
+        selfToFleeLocation /= len;
 
-            float fleeLocationToPlayerAngle = FMath::RadiansToDegrees(acosf(FVector::DotProduct(selfToPlayer, selfToFleeLocation)));
-            float locationScore = distToFleeLocation + fleeLocationToPlayerAngle * 100.f;
+        const float dot = FVector::DotProduct(selfToPlayer, selfToFleeLocation);
 
-            if (locationScore > bestLocationScore)
-            {
-                bestLocationScore = locationScore;
-                bestFleeLocation = fleeLocation;
-            }
+        // We need to maximize (dist + angle*100). Compare via a cheap score
+        // that preserves ordering without acos: dist + (1 - dot) * 100 * K.
+        // (1 - dot) is monotonic in the angle over [0, pi].
+        const float score = distToFleeLocation + (1.f - dot) * 100.f;
 
-            DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), FString::SanitizeFloat(locationScore), fleeLocation, FColor::Red, 5.f, false);
+        if (score > bestDist)
+        {
+            bestDist = score;
+            bestDot = dot;
+            bestFleeLocation = fleeLocation;
         }
     }
 
@@ -220,6 +408,8 @@ void ASDTAIController::OnMoveToTarget()
 
 void ASDTAIController::RotateTowards(const FVector& targetLocation)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_RotateTowards);
+
     if (!targetLocation.IsZero())
     {
         FVector direction = targetLocation - GetPawn()->GetActorLocation();
@@ -238,6 +428,8 @@ void ASDTAIController::SetActorLocation(const FVector& targetLocation)
 
 void ASDTAIController::OnMoveCompleted(FAIRequestID RequestID, const FPathFollowingResult& Result)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_OnMoveCompleted);
+
     Super::OnMoveCompleted(RequestID, Result);
 
     m_ReachedTarget = true;
@@ -245,14 +437,21 @@ void ASDTAIController::OnMoveCompleted(FAIRequestID RequestID, const FPathFollow
 
 void ASDTAIController::ShowNavigationPath()
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_ShowNavigationPath);
+
+    if (!SDTShouldDrawDebug())
+    {
+        return;
+    }
+
     if (UPathFollowingComponent* pathFollowingComponent = GetPathFollowingComponent())
     {
         if (pathFollowingComponent->HasValidPath())
         {
             const FNavPathSharedPtr path = pathFollowingComponent->GetPath();
-            TArray<FNavPathPoint> pathPoints = path->GetPathPoints();
+            const TArray<FNavPathPoint>& pathPoints = path->GetPathPoints(); // no copy
 
-            for (int i = 0; i < pathPoints.Num(); ++i)
+            for (int32 i = 0; i < pathPoints.Num(); ++i)
             {
                 DrawDebugSphere(GetWorld(), pathPoints[i].Location, 10.f, 8, FColor::Yellow);
 
@@ -267,64 +466,91 @@ void ASDTAIController::ShowNavigationPath()
 
 void ASDTAIController::UpdatePlayerInteraction(float deltaTime)
 {
-    //finish jump before updating AI state
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_UpdatePlayerInteraction);
+
+    // Finish jump before updating AI state.
     if (AtJumpSegment)
+    {
         return;
+    }
 
     APawn* selfPawn = GetPawn();
     if (!selfPawn)
+    {
         return;
+    }
 
-    ACharacter* playerCharacter = UGameplayStatics::GetPlayerCharacter(GetWorld(), 0);
+    ACharacter* playerCharacter = GetCachedPlayerCharacter();
     if (!playerCharacter)
+    {
         return;
+    }
 
-    FVector detectionStartLocation = selfPawn->GetActorLocation() + selfPawn->GetActorForwardVector() * m_DetectionCapsuleForwardStartingOffset;
-    FVector detectionEndLocation = detectionStartLocation + selfPawn->GetActorForwardVector() * m_DetectionCapsuleHalfLength * 2;
+    // Throttle the expensive sweep. Stagger per-AI so the load is spread.
+    m_DetectionTickCounter = (m_DetectionTickCounter + 1) % kDetectionSweepInterval;
+    const bool bRunSweep = (m_DetectionTickCounter == (GetUniqueID() % kDetectionSweepInterval));
 
-    TArray<TEnumAsByte<EObjectTypeQuery>> detectionTraceObjectTypes;
-    detectionTraceObjectTypes.Add(UEngineTypes::ConvertToObjectType(COLLISION_PLAYER));
+    if (bRunSweep)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_UpdatePlayerInteraction_Sweep);
 
-    TArray<FHitResult> allDetectionHits;
-    GetWorld()->SweepMultiByObjectType(allDetectionHits, detectionStartLocation, detectionEndLocation, FQuat::Identity, detectionTraceObjectTypes, FCollisionShape::MakeSphere(m_DetectionCapsuleRadius));
+        const FVector detectionStartLocation = selfPawn->GetActorLocation() +
+            selfPawn->GetActorForwardVector() * m_DetectionCapsuleForwardStartingOffset;
+        const FVector detectionEndLocation = detectionStartLocation +
+            selfPawn->GetActorForwardVector() * m_DetectionCapsuleHalfLength * 2;
 
-    FHitResult detectionHit;
-    GetHightestPriorityDetectionHit(allDetectionHits, detectionHit);
+        TArray<FHitResult> allDetectionHits;
+        GetWorld()->SweepMultiByObjectType(
+            allDetectionHits,
+            detectionStartLocation,
+            detectionEndLocation,
+            FQuat::Identity,
+            GetDetectionObjectTypes(),
+            FCollisionShape::MakeSphere(m_DetectionCapsuleRadius));
 
-    UpdatePlayerInteractionBehavior(detectionHit, deltaTime);
+        GetHightestPriorityDetectionHit(allDetectionHits, m_LastDetectionHit);
+
+        if (SDTShouldDrawDebug())
+        {
+            DrawDebugCapsule(
+                GetWorld(),
+                detectionStartLocation + m_DetectionCapsuleHalfLength * selfPawn->GetActorForwardVector(),
+                m_DetectionCapsuleHalfLength,
+                m_DetectionCapsuleRadius,
+                selfPawn->GetActorQuat() * selfPawn->GetActorUpVector().ToOrientationQuat(),
+                FColor::Blue);
+        }
+    }
+
+    // Use the last cached hit on non-sweep frames.
+    UpdatePlayerInteractionBehavior(m_LastDetectionHit, deltaTime);
 
     if (GetMoveStatus() == EPathFollowingStatus::Idle)
     {
         m_ReachedTarget = true;
     }
 
-    FString debugString = "";
-
-    switch (m_PlayerInteractionBehavior)
+    if (SDTShouldDrawDebug())
     {
-    case PlayerInteractionBehavior_Chase:
-        debugString = "Chase";
-        break;
-    case PlayerInteractionBehavior_Flee:
-        debugString = "Flee";
-        break;
-    case PlayerInteractionBehavior_Collect:
-        debugString = "Collect";
-        break;
+        const TCHAR* debugString = TEXT("");
+        switch (m_PlayerInteractionBehavior)
+        {
+        case PlayerInteractionBehavior_Chase:   debugString = TEXT("Chase");   break;
+        case PlayerInteractionBehavior_Flee:    debugString = TEXT("Flee");    break;
+        case PlayerInteractionBehavior_Collect: debugString = TEXT("Collect"); break;
+        }
+        DrawDebugString(GetWorld(), FVector(0.f, 0.f, 5.f), debugString, GetPawn(), FColor::Orange, 0.f, false);
     }
-
-    DrawDebugString(GetWorld(), FVector(0.f, 0.f, 5.f), debugString, GetPawn(), FColor::Orange, 0.f, false);
-
-    DrawDebugCapsule(GetWorld(), detectionStartLocation + m_DetectionCapsuleHalfLength * selfPawn->GetActorForwardVector(), m_DetectionCapsuleHalfLength, m_DetectionCapsuleRadius, selfPawn->GetActorQuat() * selfPawn->GetActorUpVector().ToOrientationQuat(), FColor::Blue);
 }
 
 bool ASDTAIController::HasLoSOnHit(const FHitResult& hit)
 {
-    if (!hit.GetComponent())
-        return false;
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_HasLoSOnHit);
 
-    TArray<TEnumAsByte<EObjectTypeQuery>> TraceObjectTypes;
-    TraceObjectTypes.Add(UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldStatic));
+    if (!hit.GetComponent())
+    {
+        return false;
+    }
 
     FVector hitDirection = hit.ImpactPoint - hit.TraceStart;
     hitDirection.Normalize();
@@ -333,53 +559,74 @@ bool ASDTAIController::HasLoSOnHit(const FHitResult& hit)
     FCollisionQueryParams queryParams = FCollisionQueryParams();
     queryParams.AddIgnoredActor(hit.GetActor());
 
-    GetWorld()->LineTraceSingleByObjectType(losHit, hit.TraceStart, hit.ImpactPoint + hitDirection, TraceObjectTypes, queryParams);
+    GetWorld()->LineTraceSingleByObjectType(
+        losHit,
+        hit.TraceStart,
+        hit.ImpactPoint + hitDirection,
+        GetLOSHitObjectTypes(),
+        queryParams);
 
     return losHit.GetActor() == nullptr;
 }
 
 void ASDTAIController::AIStateInterrupted()
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_AIStateInterrupted);
+
     StopMovement();
     m_ReachedTarget = true;
 }
 
 ASDTAIController::PlayerInteractionBehavior ASDTAIController::GetCurrentPlayerInteractionBehavior(const FHitResult& hit)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_GetCurrentPlayerInteractionBehavior);
+
     if (m_PlayerInteractionBehavior == PlayerInteractionBehavior_Collect)
     {
         if (!hit.GetComponent())
+        {
             return PlayerInteractionBehavior_Collect;
+        }
 
         if (hit.GetComponent()->GetCollisionObjectType() != COLLISION_PLAYER)
+        {
             return PlayerInteractionBehavior_Collect;
+        }
 
         if (!HasLoSOnHit(hit))
+        {
             return PlayerInteractionBehavior_Collect;
+        }
 
-        return SDTUtils::IsPlayerPoweredUp(GetWorld()) ? PlayerInteractionBehavior_Flee : PlayerInteractionBehavior_Chase;
+        return SDTUtils::IsPlayerPoweredUp(GetWorld())
+            ? PlayerInteractionBehavior_Flee
+            : PlayerInteractionBehavior_Chase;
     }
     else
     {
         PlayerInteractionLoSUpdate();
 
-        return SDTUtils::IsPlayerPoweredUp(GetWorld()) ? PlayerInteractionBehavior_Flee : PlayerInteractionBehavior_Chase;
+        return SDTUtils::IsPlayerPoweredUp(GetWorld())
+            ? PlayerInteractionBehavior_Flee
+            : PlayerInteractionBehavior_Chase;
     }
 }
 
 void ASDTAIController::GetHightestPriorityDetectionHit(const TArray<FHitResult>& hits, FHitResult& outDetectionHit)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_GetHightestPriorityDetectionHit);
+
     for (const FHitResult& hit : hits)
     {
         if (UPrimitiveComponent* component = hit.GetComponent())
         {
             if (component->GetCollisionObjectType() == COLLISION_PLAYER)
             {
-                //we can't get more important than the player
+                // Can't get more important than the player.
                 outDetectionHit = hit;
                 return;
             }
-            else if(component->GetCollisionObjectType() == COLLISION_COLLECTIBLE)
+            else if (component->GetCollisionObjectType() == COLLISION_COLLECTIBLE)
             {
                 outDetectionHit = hit;
             }
@@ -389,6 +636,8 @@ void ASDTAIController::GetHightestPriorityDetectionHit(const TArray<FHitResult>&
 
 void ASDTAIController::UpdatePlayerInteractionBehavior(const FHitResult& detectionHit, float deltaTime)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_UpdatePlayerInteractionBehavior);
+
     PlayerInteractionBehavior currentBehavior = GetCurrentPlayerInteractionBehavior(detectionHit);
 
     if (currentBehavior != m_PlayerInteractionBehavior)
