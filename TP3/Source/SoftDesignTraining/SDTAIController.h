@@ -94,15 +94,24 @@ protected:
     FTimerHandle m_PlayerInteractionNoLosTimer;
     PlayerInteractionBehavior m_PlayerInteractionBehavior;
 
-    TWeakObjectPtr<ACharacter>              CachedPlayerCharacter;
-    TWeakObjectPtr<USDTChaseGroupSubsystem> CachedChaseGroupSubsystem;
-    TArray<TWeakObjectPtr<ASDTCollectible>> CachedCollectibles;
+    // -----------------------------------------------------------------------
+    // Cached lookups (populated in OnPossess, cleared in OnUnPossess)
+    // -----------------------------------------------------------------------
+    TWeakObjectPtr<ACharacter>               CachedPlayerCharacter;
+    TWeakObjectPtr<USDTChaseGroupSubsystem>  CachedChaseGroupSubsystem;
+    TArray<TWeakObjectPtr<ASDTCollectible>>  CachedCollectibles;
     TArray<TWeakObjectPtr<ASDTFleeLocation>> CachedFleeLocations;
 
+    // -----------------------------------------------------------------------
+    // Detection sweep throttle / LoS transition tracking
+    // -----------------------------------------------------------------------
     int32      m_DetectionTickCounter = 0;
     FHitResult m_LastDetectionHit;
     bool       m_bHadLoSLastFrame = false;
 
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
     void        RefreshCachedLevelActors();
     ACharacter* GetCachedPlayerCharacter();
 

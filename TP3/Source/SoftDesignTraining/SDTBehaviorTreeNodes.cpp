@@ -22,6 +22,29 @@ namespace
     const FName LastSeenKey(TEXT("LastSeenTime"));
     const FName ShouldFleeKey(TEXT("ShouldFlee"));
     const FName CanChaseKey(TEXT("CanChase"));
+
+    // Cached, never-changing query params (avoid per-call TArray/params construction).
+    const FCollisionObjectQueryParams& GetPlayerObjectsQuery()
+    {
+        static const FCollisionObjectQueryParams Objs = []()
+            {
+                FCollisionObjectQueryParams O;
+                O.AddObjectTypesToQuery(COLLISION_PLAYER);
+                return O;
+            }();
+        return Objs;
+    }
+
+    const FCollisionObjectQueryParams& GetWorldStaticQuery()
+    {
+        static const FCollisionObjectQueryParams Objs = []()
+            {
+                FCollisionObjectQueryParams O;
+                O.AddObjectTypesToQuery(ECC_WorldStatic);
+                return O;
+            }();
+        return Objs;
+    }
 }
 
 UBTTask_SDTFindDestination::UBTTask_SDTFindDestination()
@@ -32,6 +55,8 @@ UBTTask_SDTFindDestination::UBTTask_SDTFindDestination()
 EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
     UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_ExecuteTask);
+
     const AAIController* controller = OwnerComp.GetAIOwner();
     const APawn* agent = controller ? controller->GetPawn() : nullptr;
     UBlackboardComponent* blackboard = OwnerComp.GetBlackboardComponent();
@@ -47,6 +72,8 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
 
     if (fleeing)
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_FleeScoring);
+
         const ACharacter* player = UGameplayStatics::GetPlayerCharacter(world, 0);
         if (player)
         {
@@ -74,6 +101,8 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
     }
     else
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_CollectScan);
+
         TArray<ASDTCollectible*> available;
         for (TActorIterator<ASDTCollectible> it(world); it; ++it)
         {
@@ -96,7 +125,7 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
     }
 
     blackboard->SetValueAsVector(destinationKey, destination->GetActorLocation());
-    
+
     return EBTNodeResult::Succeeded;
 }
 
@@ -113,6 +142,8 @@ UBTService_SDTDetectPlayer::UBTService_SDTDetectPlayer(
 void UBTService_SDTDetectPlayer::TickNode(
     UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_TickNode);
+
     Super::TickNode(OwnerComp, NodeMemory, DeltaSeconds);
 
     ASDTAIController* controller = Cast<ASDTAIController>(OwnerComp.GetAIOwner());
@@ -156,17 +187,16 @@ void UBTService_SDTDetectPlayer::TickNode(
 
         if (!wasTracking)
         {
+            TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_Sweep);
+
             const FVector forward = agent->GetActorForwardVector();
             traceStart = origin + forward * controller->m_DetectionCapsuleForwardStartingOffset;
             const FVector end = traceStart
                 + forward * (2.0f * controller->m_DetectionCapsuleHalfLength);
 
-            FCollisionObjectQueryParams playerObjects;
-            playerObjects.AddObjectTypesToQuery(COLLISION_PLAYER);
-
             TArray<FHitResult> hits;
             world->SweepMultiByObjectType(
-                hits, traceStart, end, FQuat::Identity, playerObjects,
+                hits, traceStart, end, FQuat::Identity, GetPlayerObjectsQuery(),
                 FCollisionShape::MakeSphere(controller->m_DetectionCapsuleRadius),
                 queryParams);
 
@@ -176,15 +206,14 @@ void UBTService_SDTDetectPlayer::TickNode(
 
         if (inDetectionRange)
         {
-            FCollisionObjectQueryParams walls;
-            walls.AddObjectTypesToQuery(ECC_WorldStatic);
+            TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_LoSTrace);
 
             FHitResult wallHit;
             seesPlayer = !world->LineTraceSingleByObjectType(
-                wallHit, traceStart, player->GetActorLocation(), walls, queryParams);
+                wallHit, traceStart, player->GetActorLocation(), GetWorldStaticQuery(), queryParams);
         }
     }
-    
+
     TOptional<FVector> sharedLocation;
 
     if (seesPlayer)
@@ -201,6 +230,8 @@ void UBTService_SDTDetectPlayer::TickNode(
 
     else if (Group)
     {
+        TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_GroupLookup);
+
         sharedLocation = Group->GetRecentPlayerLocation(*controller, now);
         if (sharedLocation.IsSet())
         {
@@ -212,7 +243,7 @@ void UBTService_SDTDetectPlayer::TickNode(
     const bool shouldFlee = hasTarget && SDTUtils::IsPlayerPoweredUp(world);
     blackboard->SetValueAsBool(ShouldFleeKey, shouldFlee);
     blackboard->SetValueAsBool(CanChaseKey, hasTarget && !shouldFlee);
-    
+
 }
 
 UBTTask_SDTRegisterWithChaseGroup::UBTTask_SDTRegisterWithChaseGroup()
@@ -223,6 +254,8 @@ UBTTask_SDTRegisterWithChaseGroup::UBTTask_SDTRegisterWithChaseGroup()
 EBTNodeResult::Type UBTTask_SDTRegisterWithChaseGroup::ExecuteTask(
     UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
 {
+    TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTRegisterWithChaseGroup_ExecuteTask);
+
     AAIController* Controller = OwnerComp.GetAIOwner();
     UWorld* World = OwnerComp.GetWorld();
     if (!Controller || !Controller->GetPawn() || !World)

@@ -1,3 +1,5 @@
+// Fill out your copyright notice in the Description page of Project Settings.
+
 #include "SDTChaseGroupSubsystem.h"
 
 #include "AIController.h"
@@ -17,19 +19,22 @@ void USDTChaseGroupSubsystem::RegisterAgent(AAIController& Controller)
 void USDTChaseGroupSubsystem::ReportPlayerSeen(
     const AAIController& Controller, const FVector& Location, float Now)
 {
-    if (Members.Contains(TWeakObjectPtr<AAIController>(
-            const_cast<AAIController*>(&Controller))))
-    {
-        LastKnownPlayerLocation = Location;
-        LastGroupSightingTime = Now;
-    }
+    // Auto-join: any agent that reports a sighting becomes a member.
+    // This removes the ordering dependency between registration and the first
+    // sighting, so the group reforms immediately after any DissolveGroup
+    // (power-up / player death / lost-sight) as soon as one agent re-acquires LoS.
+    Members.Add(TWeakObjectPtr<AAIController>(
+        const_cast<AAIController*>(&Controller)));
+
+    LastKnownPlayerLocation = Location;
+    LastGroupSightingTime = Now;
 }
 
 TOptional<FVector> USDTChaseGroupSubsystem::GetRecentPlayerLocation(
     const AAIController& Controller, float Now) const
 {
     if (Members.Contains(TWeakObjectPtr<AAIController>(
-            const_cast<AAIController*>(&Controller)))
+        const_cast<AAIController*>(&Controller)))
         && LastKnownPlayerLocation.IsSet()
         && Now - LastGroupSightingTime <= 3.f)
     {

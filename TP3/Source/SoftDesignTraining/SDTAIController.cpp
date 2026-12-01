@@ -122,6 +122,17 @@ void ASDTAIController::OnPossess(APawn* InPawn)
     {
         CachedChaseGroupSubsystem = world->GetSubsystem<USDTChaseGroupSubsystem>();
         CachedPlayerCharacter = UGameplayStatics::GetPlayerCharacter(world, 0);
+
+        // Initial join: guarantees the very first sighting ReportPlayerSeen call
+        // succeeds (the group's ReportPlayerSeen only updates state for members).
+        // Branch [2] of the behavior tree re-registers on chase entry, which is
+        // what recovers membership after a DissolveGroup (power-up / player death
+        // / lost-sight). RegisterAgent is idempotent, so these two paths do not
+        // conflict.
+        if (USDTChaseGroupSubsystem* Group = CachedChaseGroupSubsystem.Get())
+        {
+            Group->RegisterAgent(*this);
+        }
     }
 
     // Populate cached collectible / flee-location lists once (they are static level actors).
