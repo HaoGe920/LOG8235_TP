@@ -4,9 +4,30 @@
 #include "SoftDesignTraining.h"
 #include "SDTUtils.h"
 #include "SDTAIController.h"
+#include "SoftDesignTrainingMainCharacter.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "Kismet/GameplayStatics.h"
 
 #include "DrawDebugHelpers.h"
+
+namespace
+{
+    // True if the AI at `Location` is horizontally inside the player's always-on
+    // debug circle. Same predicate as ASDTAIController::IsInsidePlayerDebugCircle(),
+    // reached from the component so the two filters can never disagree.
+    bool IsInsidePlayerDebugCircle(const UWorld* World, const FVector& Location)
+    {
+        if (!World)
+        {
+            return false;
+        }
+
+        const ASoftDesignTrainingMainCharacter* Player =
+            Cast<ASoftDesignTrainingMainCharacter>(
+                UGameplayStatics::GetPlayerCharacter(World, 0));
+        return Player && Player->IsInsideDebugCircle(Location);
+    }
+}
 
 USDTPathFollowingComponent::USDTPathFollowingComponent(const FObjectInitializer& ObjectInitializer)
 {
@@ -26,7 +47,13 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
 
     const FNavPathPoint& SegmentStart = points[MoveSegmentStartIndex];
 
-    DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), FString::SanitizeFloat(m_JumpProgressRatio), GetOwner()->GetParentActor(), FColor::Red, 0.f, false);
+    // Only AI inside the player's debug circle draw debug visuals.
+    const bool bDrawDebugForThisAI = IsInsidePlayerDebugCircle(GetWorld(), CurrentLocation);
+
+    if (bDrawDebugForThisAI)
+    {
+        DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), FString::SanitizeFloat(m_JumpProgressRatio), GetOwner()->GetParentActor(), FColor::Red, 0.f, false);
+    }
 
     if (SDTUtils::HasJumpFlag(SegmentStart))
     {
@@ -48,7 +75,10 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
 
                 NavMovementInterface->RequestDirectMove((nextLocation - controller->GetPawn()->GetActorLocation()) * controller->JumpSpeed, bNotFollowingLastSegment);
 
-                DrawDebugSphere(GetWorld(), nextLocation, 10.f, 8, FColor::Red, false, 5.f);
+                if (bDrawDebugForThisAI)
+                {
+                    DrawDebugSphere(GetWorld(), nextLocation, 10.f, 8, FColor::Red, false, 5.f);
+                }
             }
             else
             {
@@ -70,13 +100,13 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
                 NavMovementInterface->RequestDirectMove((CurrentTarget - controller->GetPawn()->GetActorLocation()), bNotFollowingLastSegment);
             }
         }
-        
+
         return;
     }
 
     // set to false by default, we will set set this back to true if appropriate
     bIsDecelerating = false;
-    
+
     const bool bAccelerationBased = NavMovementInterface->UseAccelerationForPathFollowing();
     if (bAccelerationBased)
     {
@@ -165,4 +195,3 @@ void USDTPathFollowingComponent::SetMoveSegment(int32 SegmentStartIndex)
         }
     }
 }
-
