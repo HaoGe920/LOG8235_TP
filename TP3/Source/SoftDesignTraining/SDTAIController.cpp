@@ -12,26 +12,7 @@
 #include "EngineUtils.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "SDTChaseGroupSubsystem.h"
-
-// ---------------------------------------------------------------------------
-// Tunables for CPU optimization
-// ---------------------------------------------------------------------------
-
-// Draw debug helpers only when explicitly enabled (off in shipping by default).
-static TAutoConsoleVariable<int32> CVarSDTAIDrawDebug(
-    TEXT("sdt.AI.DrawDebug"),
-    0,
-    TEXT("Enable SDT AI debug drawing (0=off, 1=on)"),
-    ECVF_Default);
-
-static FORCEINLINE bool SDTShouldDrawDebug()
-{
-#if ENABLE_DRAW_DEBUG
-    return CVarSDTAIDrawDebug.GetValueOnGameThread() != 0;
-#else
-    return false;
-#endif
-}
+#include "SoftDesignTrainingMainCharacter.h"
 
 // Throttle the expensive detection sweep. Stagger across AI so load is spread.
 static constexpr int32 kDetectionSweepInterval = 3; // run sweep every N ticks per AI
@@ -91,7 +72,7 @@ void ASDTAIController::Tick(float DeltaSeconds)
 
     const APawn* agent = GetPawn();
     UWorld* world = GetWorld();
-    if (!agent || !world || !SDTShouldDrawDebug())
+    if (!agent || !world )
     {
         return;
     }
@@ -103,6 +84,7 @@ void ASDTAIController::Tick(float DeltaSeconds)
     }
 
     const USDTChaseGroupSubsystem* group = CachedChaseGroupSubsystem.Get();
+
     if (group && group->IsMember(*this))
     {
         const FVector marker = agent->GetActorLocation() + FVector(0.f, 0.f, 130.f);
@@ -300,7 +282,7 @@ void ASDTAIController::PlayerInteractionLoSUpdate()
                 GetWorld()->GetTimerManager().ClearTimer(m_PlayerInteractionNoLosTimer);
                 m_PlayerInteractionNoLosTimer.Invalidate();
             }
-            if (SDTShouldDrawDebug())
+            if (IsInsidePlayerDebugCircle())
             {
                 DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("Got LoS"),
                     GetPawn(), FColor::Red, 5.f, false);
@@ -316,7 +298,7 @@ void ASDTAIController::PlayerInteractionLoSUpdate()
                     &ASDTAIController::OnPlayerInteractionNoLosDone,
                     3.f, false);
             }
-            if (SDTShouldDrawDebug())
+            if (IsInsidePlayerDebugCircle())
             {
                 DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("Lost LoS"),
                     GetPawn(), FColor::Red, 5.f, false);
@@ -332,7 +314,7 @@ void ASDTAIController::OnPlayerInteractionNoLosDone()
 
     GetWorld()->GetTimerManager().ClearTimer(m_PlayerInteractionNoLosTimer);
 
-    if (SDTShouldDrawDebug())
+    if (IsInsidePlayerDebugCircle())
     {
         DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), TEXT("TIMER DONE"),
             GetPawn(), FColor::Red, 5.f, false);
@@ -450,7 +432,7 @@ void ASDTAIController::ShowNavigationPath()
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(ASDTAIController_ShowNavigationPath);
 
-    if (!SDTShouldDrawDebug())
+    if (!IsInsidePlayerDebugCircle())
     {
         return;
     }
@@ -521,7 +503,7 @@ void ASDTAIController::UpdatePlayerInteraction(float deltaTime)
 
         GetHightestPriorityDetectionHit(allDetectionHits, m_LastDetectionHit);
 
-        if (SDTShouldDrawDebug())
+        if (IsInsidePlayerDebugCircle())
         {
             DrawDebugCapsule(
                 GetWorld(),
@@ -541,7 +523,7 @@ void ASDTAIController::UpdatePlayerInteraction(float deltaTime)
         m_ReachedTarget = true;
     }
 
-    if (SDTShouldDrawDebug())
+    if (IsInsidePlayerDebugCircle())
     {
         const TCHAR* debugString = TEXT("");
         switch (m_PlayerInteractionBehavior)
@@ -656,4 +638,27 @@ void ASDTAIController::UpdatePlayerInteractionBehavior(const FHitResult& detecti
         m_PlayerInteractionBehavior = currentBehavior;
         AIStateInterrupted();
     }
+}
+
+bool ASDTAIController::IsInsidePlayerDebugCircle() const
+{
+    if (!CachedPlayerCharacter.IsValid())
+    {
+        return false;
+    }
+
+    const ASoftDesignTrainingMainCharacter* Player =
+        Cast<ASoftDesignTrainingMainCharacter>(CachedPlayerCharacter.Get());
+    if (!Player)
+    {
+        return false;
+    }
+
+    const APawn* MyPawn = GetPawn();
+    if (!MyPawn)
+    {
+        return false;
+    }
+
+    return Player->IsInsideDebugCircle(MyPawn->GetActorLocation());
 }

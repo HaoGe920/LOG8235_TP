@@ -3,9 +3,21 @@
 #include "SDTChaseGroupSubsystem.h"
 
 #include "AIController.h"
+#include "SDTUtils.h"
+
+bool USDTChaseGroupSubsystem::CanJoin() const
+{
+    const UWorld* World = GetWorld();
+    return World && !SDTUtils::IsPlayerPoweredUp(const_cast<UWorld*>(World));
+}
 
 void USDTChaseGroupSubsystem::RegisterAgent(AAIController& Controller)
 {
+    if (!CanJoin())
+    {
+        return;   // no new group while the player is powered up
+    }
+
     const TWeakObjectPtr<AAIController> Member(&Controller);
     if (Members.Contains(Member))
     {
@@ -19,6 +31,10 @@ void USDTChaseGroupSubsystem::RegisterAgent(AAIController& Controller)
 void USDTChaseGroupSubsystem::ReportPlayerSeen(
     const AAIController& Controller, const FVector& Location, float Now)
 {
+    if (!CanJoin())
+    {
+        return;   // no new group while the player is powered up
+    }
     // Auto-join: any agent that reports a sighting becomes a member.
     // This removes the ordering dependency between registration and the first
     // sighting, so the group reforms immediately after any DissolveGroup

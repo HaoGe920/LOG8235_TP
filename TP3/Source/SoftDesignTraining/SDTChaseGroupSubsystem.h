@@ -23,6 +23,7 @@ public:
     }
     void OnPlayerDeath(float Now);
     bool IsMember(AAIController& Controller) const;
+    bool CanJoin() const;
 
 private:
     TSet<TWeakObjectPtr<AAIController>> Members;

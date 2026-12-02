@@ -20,6 +20,20 @@ public:
 
     bool IsPoweredUp() { return m_IsPoweredUp; }
 
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
+    float m_DebugCircleRadius = 1500.f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Debug")
+    FColor m_DebugCircleColor = FColor::Cyan;
+
+    void Tick(float DeltaSeconds);
+
+    /** True if WorldLocation is horizontally within m_DebugCircleRadius of the player. */
+    UFUNCTION(BlueprintCallable, Category = "Debug")
+    bool IsInsideDebugCircle(const FVector& WorldLocation) const;
+
+    float GetDebugCircleRadius() const { return m_DebugCircleRadius; }
+
 protected:
     virtual void OnBeginOverlap(UPrimitiveComponent* OverlappedComponent, AActor* OtherActor, UPrimitiveComponent* OtherComponent, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult) override;
 

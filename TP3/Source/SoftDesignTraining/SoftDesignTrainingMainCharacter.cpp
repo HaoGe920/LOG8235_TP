@@ -66,3 +66,43 @@ void ASoftDesignTrainingMainCharacter::OnPowerUpDone()
 
     GetWorld()->GetTimerManager().ClearTimer(m_PowerUpTimer);
 }
+
+// Fill out your copyright notice in the Description page of Project Settings.
+#include "DrawDebugHelpers.h"
+
+// ... your existing constructor, OnBeginOverlap, OnCollectPowerUp, Die, etc. ...
+
+void ASoftDesignTrainingMainCharacter::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+
+    // Always-on debug circle around the player.
+    // No master switch — this is intentionally unconditional so the AI debug
+    // filter below is always meaningful.
+    if (UWorld* World = GetWorld())
+    {
+        const FVector Center = GetActorLocation();
+
+        // Flat circle on the ground plane so it reads as a gameplay radius.
+        DrawDebugCircle(
+            World,
+            Center,
+            m_DebugCircleRadius,
+            /*Segments=*/64,
+            m_DebugCircleColor,
+            /*bPersistentLines=*/false,
+            /*LifeTime=*/0.f,          // re-issued every frame
+            /*DepthPriority=*/0,
+            /*Thickness=*/2.f,
+            FVector(1.f, 0.f, 0.f),    // X axis of the circle
+            FVector(0.f, 1.f, 0.f),    // Y axis of the circle
+            /*bDrawAxis=*/false);
+    }
+}
+
+bool ASoftDesignTrainingMainCharacter::IsInsideDebugCircle(const FVector& WorldLocation) const
+{
+    // Horizontal (2D) distance so vertical offset (jump height) doesn't matter.
+    const FVector Delta = WorldLocation - GetActorLocation();
+    return Delta.SizeSquared2D() <= (m_DebugCircleRadius * m_DebugCircleRadius);
+}
