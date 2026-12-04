@@ -34,24 +34,26 @@ void ASoftDesignTrainingMainCharacter::OnBeginOverlap(UPrimitiveComponent* Overl
     {
         if (!IsPoweredUp())
         {
-            if (USDTChaseGroupSubsystem* Group =
-                GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
-            {
-                Group->OnPlayerDeath(GetWorld()->GetTimeSeconds());
-            }
-            SetActorLocation(m_StartingPosition);
+            Die();
         }
     }
 }
 
-void ASoftDesignTrainingMainCharacter::OnCollectPowerUp()
+void ASoftDesignTrainingMainCharacter::Die()
 {
-    m_IsPoweredUp = true;
     if (USDTChaseGroupSubsystem* Group =
         GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
     {
-        Group->DissolveGroup(TEXT("power-up"));
+        Group->OnPlayerDeath(GetWorld()->GetTimeSeconds());
     }
+
+    Super::Die();
+}
+
+void ASoftDesignTrainingMainCharacter::OnCollectPowerUp()
+{
+    // The group manager switches the team to Flee on its own (it polls the power-up).
+    m_IsPoweredUp = true;
 
     GetMesh()->SetMaterial(0, m_PoweredUpMaterial);
 

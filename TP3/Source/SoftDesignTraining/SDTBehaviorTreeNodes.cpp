@@ -12,16 +12,30 @@
 #include "SDTFleeLocation.h"
 #include "SDTUtils.h"
 #include "SDTChaseGroupSubsystem.h"
+#include "SDTBlackboardKeys.h"
+#include "SDTPursuitStrategy.h"
 #include "DrawDebugHelpers.h"
+#include "EnvironmentQuery/EnvQuery.h"
+#include "EnvironmentQuery/EnvQueryManager.h"
 
 namespace
 {
-    const FName CollectKey(TEXT("CollectibleDestination"));
-    const FName FleeKey(TEXT("FleeDestination"));
-    const FName ChaseKey(TEXT("ChaseDestination"));
-    const FName LastSeenKey(TEXT("LastSeenTime"));
-    const FName ShouldFleeKey(TEXT("ShouldFlee"));
-    const FName CanChaseKey(TEXT("CanChase"));
+    const FName& CollectKey = SDTBlackboardKeys::CollectibleDestination;
+    const FName& FleeKey = SDTBlackboardKeys::FleeDestination;
+
+    // The agent's strategy, as associated through the blackboard; falls back to
+    // the group manager if the PursuitStrategy key is missing from the asset.
+    const USDTPursuitStrategy* GetAgentStrategy(
+        const UBlackboardComponent& Blackboard, const ASDTAIController& Controller,
+        const USDTChaseGroupSubsystem* Group)
+    {
+        if (const USDTPursuitStrategy* Strategy = Cast<USDTPursuitStrategy>(
+            Blackboard.GetValueAsObject(SDTBlackboardKeys::PursuitStrategy)))
+        {
+            return Strategy;
+        }
+        return Group ? Group->GetStrategy(Controller.GetPursuitRole()) : nullptr;
+    }
 
     // Cached, never-changing query params (avoid per-call TArray/params construction).
     const FCollisionObjectQueryParams& GetPlayerObjectsQuery()
@@ -47,9 +61,43 @@ namespace
     }
 }
 
+namespace
+{
+    // Per-agent memory of UBTTask_SDTFindDestination.
+    struct FSDTFindDestinationMemory
+    {
+        // World time before which the agent does not search again.
+        double NextSearchTime = 0.0;
+    };
+
+    double GetWorldTime(const UBehaviorTreeComponent& OwnerComp)
+    {
+        const UWorld* world = OwnerComp.GetWorld();
+        return world ? world->GetTimeSeconds() : 0.0;
+    }
+}
+
 UBTTask_SDTFindDestination::UBTTask_SDTFindDestination()
 {
     NodeName = TEXT("SDT Find Destination");
+    INIT_TASK_NODE_NOTIFY_FLAGS(); // TickTask, used while waiting
+}
+
+uint16 UBTTask_SDTFindDestination::GetInstanceMemorySize() const
+{
+    return sizeof(FSDTFindDestinationMemory);
+}
+
+void UBTTask_SDTFindDestination::InitializeMemory(
+    UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, EBTMemoryInit::Type InitType) const
+{
+    InitializeNodeMemory<FSDTFindDestinationMemory>(NodeMemory, InitType);
+}
+
+void UBTTask_SDTFindDestination::CleanupMemory(
+    UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, EBTMemoryClear::Type CleanupType) const
+{
+    CleanupNodeMemory<FSDTFindDestinationMemory>(NodeMemory, CleanupType);
 }
 
 EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
@@ -57,17 +105,54 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_ExecuteTask);
 
+    FSDTFindDestinationMemory* memory = CastInstanceNodeMemory<FSDTFindDestinationMemory>(NodeMemory);
+    const double now = GetWorldTime(OwnerComp);
+
+    if (now < memory->NextSearchTime)
+    {
+        // Searched too recently: the branch is looping (no candidate, unreachable
+        // or already reached destination). Wait in TickTask instead of searching
+        // and path finding again on this frame.
+        return EBTNodeResult::InProgress;
+    }
+
+    memory->NextSearchTime = now + MinSearchInterval;
+    return FindAndStoreDestination(OwnerComp) ? EBTNodeResult::Succeeded : EBTNodeResult::Failed;
+}
+
+void UBTTask_SDTFindDestination::TickTask(
+    UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds)
+{
+    FSDTFindDestinationMemory* memory = CastInstanceNodeMemory<FSDTFindDestinationMemory>(NodeMemory);
+    const double now = GetWorldTime(OwnerComp);
+    if (now < memory->NextSearchTime)
+    {
+        return;
+    }
+
+    memory->NextSearchTime = now + MinSearchInterval;
+    FinishLatentTask(OwnerComp, FindAndStoreDestination(OwnerComp)
+        ? EBTNodeResult::Succeeded
+        : EBTNodeResult::Failed);
+}
+
+bool UBTTask_SDTFindDestination::FindAndStoreDestination(UBehaviorTreeComponent& OwnerComp) const
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_Search);
+
     const AAIController* controller = OwnerComp.GetAIOwner();
     const APawn* agent = controller ? controller->GetPawn() : nullptr;
     UBlackboardComponent* blackboard = OwnerComp.GetBlackboardComponent();
     if (!agent || !blackboard)
     {
-        return EBTNodeResult::Failed;
+        return false;
     }
 
     UWorld* world = agent->GetWorld();
     const bool fleeing = DestinationType == ESDTDestinationType::FleeLocation;
     const FName destinationKey = fleeing ? FleeKey : CollectKey;
+    const FVector origin = agent->GetActorLocation();
+    const double minDistanceSq = FMath::Square(MinCandidateDistance);
     const AActor* destination = nullptr;
 
     if (fleeing)
@@ -77,24 +162,44 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
         const ACharacter* player = UGameplayStatics::GetPlayerCharacter(world, 0);
         if (player)
         {
-            const FVector origin = agent->GetActorLocation();
             const FVector playerLocation = player->GetActorLocation();
             const FVector towardPlayer = (playerLocation - origin).GetSafeNormal();
 
-            double bestScore = -1.0;
+            // First pass: candidates and the largest distance to the player,
+            // used to bring the distance term into [0, 1] like the angle term.
+            // (Before, 100 * angle in degrees reached 18000 and drowned out the distance.)
+            TArray<const ASDTFleeLocation*, TInlineAllocator<16>> candidates;
+            double maxDistanceToPlayer = 0.0;
             for (TActorIterator<ASDTFleeLocation> it(world); it; ++it)
             {
-                const FVector candidate = it->GetActorLocation();
+                maxDistanceToPlayer = FMath::Max(
+                    maxDistanceToPlayer, FVector::Dist(it->GetActorLocation(), playerLocation));
+
+                // The spot the agent stands on would end the MoveTo at once.
+                if (FVector::DistSquared(it->GetActorLocation(), origin) > minDistanceSq)
+                {
+                    candidates.Add(*it);
+                }
+            }
+
+            double bestScore = -1.0;
+            for (const ASDTFleeLocation* candidateActor : candidates)
+            {
+                const FVector candidate = candidateActor->GetActorLocation();
                 const FVector direction = (candidate - origin).GetSafeNormal();
                 const double cosine = FMath::Clamp(
                     FVector::DotProduct(towardPlayer, direction), -1.0, 1.0);
 
-                const double angle = FMath::RadiansToDegrees(FMath::Acos(cosine));
-                const double score = FVector::Dist(candidate, playerLocation) + 100.0 * angle;
+                const double angleTerm = FMath::Acos(cosine) / PI; // 0 = toward the player, 1 = opposite
+                const double distanceTerm = maxDistanceToPlayer > KINDA_SMALL_NUMBER
+                    ? FVector::Dist(candidate, playerLocation) / maxDistanceToPlayer
+                    : 0.0;
+
+                const double score = FleeDistanceWeight * distanceTerm + FleeAngleWeight * angleTerm;
                 if (score > bestScore)
                 {
                     bestScore = score;
-                    destination = *it;
+                    destination = candidateActor;
                 }
             }
         }
@@ -103,10 +208,12 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
     {
         TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTFindDestination_CollectScan);
 
-        TArray<ASDTCollectible*> available;
+        // Inline storage: no heap allocation per search.
+        TArray<ASDTCollectible*, TInlineAllocator<32>> available;
         for (TActorIterator<ASDTCollectible> it(world); it; ++it)
         {
-            if (!it->IsOnCooldown())
+            if (!it->IsOnCooldown()
+                && FVector::DistSquared(it->GetActorLocation(), origin) > minDistanceSq)
             {
                 available.Add(*it);
             }
@@ -121,12 +228,11 @@ EBTNodeResult::Type UBTTask_SDTFindDestination::ExecuteTask(
     if (!destination)
     {
         blackboard->ClearValue(destinationKey);
-        return EBTNodeResult::Failed;
+        return false;
     }
 
     blackboard->SetValueAsVector(destinationKey, destination->GetActorLocation());
-
-    return EBTNodeResult::Succeeded;
+    return true;
 }
 
 UBTService_SDTDetectPlayer::UBTService_SDTDetectPlayer(
@@ -156,36 +262,32 @@ void UBTService_SDTDetectPlayer::TickNode(
 
     UWorld* world = agent->GetWorld();
     const float now = world->GetTimeSeconds();
-
     USDTChaseGroupSubsystem* Group = world->GetSubsystem<USDTChaseGroupSubsystem>();
-
-    if (Group)
-    {
-        Group->ExpireIfPlayerLost(now);
-    }
 
     if (controller->AtJumpSegment)
     {
         return;
     }
-    const ACharacter* player = UGameplayStatics::GetPlayerCharacter(world, 0);
-    const float lastSeenTime = blackboard->GetValueAsFloat(LastSeenKey);
-    const bool wasTracking = player
-        && blackboard->IsVectorValueSet(ChaseKey)
-        && now - lastSeenTime <= 3.f
-        && (!Group || Group->WasSeenAfterLastDeath(lastSeenTime));
 
+    const ACharacter* player = UGameplayStatics::GetPlayerCharacter(world, 0);
+
+    // ---------------------------------------------------------------------
+    // Detection. While the team chases, the player's whereabouts are known,
+    // so a line of sight is enough to report a sighting; otherwise the agent
+    // must first catch the player in its forward detection capsule.
+    // ---------------------------------------------------------------------
     bool seesPlayer = false;
     if (player)
     {
+        const bool teamChasing = Group && Group->GetMode() == ESDTGroupMode::Chase;
         const FVector origin = agent->GetActorLocation();
         FVector traceStart = origin;
-        bool inDetectionRange = wasTracking;
+        bool inDetectionRange = teamChasing;
 
         FCollisionQueryParams queryParams;
         queryParams.AddIgnoredActor(agent);
 
-        if (!wasTracking)
+        if (!teamChasing)
         {
             TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_Sweep);
 
@@ -214,36 +316,154 @@ void UBTService_SDTDetectPlayer::TickNode(
         }
     }
 
-    TOptional<FVector> sharedLocation;
-
     if (seesPlayer)
     {
-        const FVector playerLocation = player->GetActorLocation();
-        blackboard->SetValueAsVector(ChaseKey, playerLocation);
-        blackboard->SetValueAsFloat(LastSeenKey, now);
-
+        blackboard->SetValueAsFloat(SDTBlackboardKeys::LastSeenTime, now);
         if (Group)
         {
-            Group->ReportPlayerSeen(*controller, playerLocation, now);
+            // One sighting puts the whole team in chase (and refreshes it during Flee).
+            Group->ReportPlayerSeen(player->GetActorLocation(), player->GetVelocity(), now);
         }
     }
 
-    else if (Group)
+    // ---------------------------------------------------------------------
+    // Mirror the group manager's state into the blackboard.
+    // ---------------------------------------------------------------------
+    ESDTGroupMode mode = ESDTGroupMode::Scatter;
+    TOptional<FVector> lastKnownPlayerLocation;
+    if (Group)
     {
-        TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTDetectPlayer_GroupLookup);
+        mode = Group->GetMode();
+        lastKnownPlayerLocation = Group->GetLastKnownPlayerLocation();
+    }
+    else if (SDTUtils::IsPlayerPoweredUp(world))
+    {
+        mode = ESDTGroupMode::Flee;
+    }
+    else if (seesPlayer)
+    {
+        mode = ESDTGroupMode::Chase;
+        lastKnownPlayerLocation = player->GetActorLocation();
+    }
 
-        sharedLocation = Group->GetRecentPlayerLocation(*controller, now);
-        if (sharedLocation.IsSet())
+    blackboard->SetValueAsEnum(SDTBlackboardKeys::GroupMode, static_cast<uint8>(mode));
+    blackboard->SetValueAsBool(SDTBlackboardKeys::ShouldFlee, mode == ESDTGroupMode::Flee);
+    blackboard->SetValueAsBool(SDTBlackboardKeys::CanChase, mode == ESDTGroupMode::Chase);
+
+    if (mode != ESDTGroupMode::Chase || !lastKnownPlayerLocation.IsSet())
+    {
+        blackboard->SetValueAsEnum(SDTBlackboardKeys::ChaseAction, static_cast<uint8>(ESDTChaseAction::Strategy));
+        blackboard->ClearValue(SDTBlackboardKeys::PursuitTarget);
+        return;
+    }
+
+    {
+        // Hysteresis: small moves of the last known position do not re-path the chase MoveTo.
+        const FVector newDestination = lastKnownPlayerLocation.GetValue();
+        const bool isSet = blackboard->IsVectorValueSet(SDTBlackboardKeys::ChaseDestination);
+        if (!isSet || FVector::DistSquared(
+                blackboard->GetValueAsVector(SDTBlackboardKeys::ChaseDestination), newDestination)
+            > FMath::Square(ChaseDestinationUpdateDistance))
         {
-            blackboard->SetValueAsVector(ChaseKey, sharedLocation.GetValue());
+            blackboard->SetValueAsVector(SDTBlackboardKeys::ChaseDestination, newDestination);
         }
     }
 
-    const bool hasTarget = seesPlayer || wasTracking || sharedLocation.IsSet();
-    const bool shouldFlee = hasTarget && SDTUtils::IsPlayerPoweredUp(world);
-    blackboard->SetValueAsBool(ShouldFleeKey, shouldFlee);
-    blackboard->SetValueAsBool(CanChaseKey, hasTarget && !shouldFlee);
+    // ---------------------------------------------------------------------
+    // Close-range switch, with hysteresis: enter below Enter, leave above Exit.
+    // Direct / Predictive / Flanker chase the player directly;
+    // the Distance Keeper goes back to collectible wandering.
+    // ---------------------------------------------------------------------
+    ESDTChaseAction action = ESDTChaseAction::Strategy;
+    if (const USDTPursuitStrategy* strategy = GetAgentStrategy(*blackboard, *controller, Group))
+    {
+        const ESDTChaseAction current = static_cast<ESDTChaseAction>(
+            blackboard->GetValueAsEnum(SDTBlackboardKeys::ChaseAction));
+        const float distance = FVector::Dist2D(agent->GetActorLocation(), lastKnownPlayerLocation.GetValue());
 
+        const bool wasClose = current != ESDTChaseAction::Strategy;
+        const bool isClose = wasClose
+            ? distance < strategy->CloseRangeExitDistance
+            : distance < strategy->CloseRangeEnterDistance;
+
+        if (isClose)
+        {
+            action = strategy->CloseRangeBehavior == ESDTCloseRangeBehavior::Wander
+                ? ESDTChaseAction::Wander
+                : ESDTChaseAction::Direct;
+        }
+    }
+
+    blackboard->SetValueAsEnum(SDTBlackboardKeys::ChaseAction, static_cast<uint8>(action));
+}
+
+UBTService_SDTPursuitTarget::UBTService_SDTPursuitTarget(
+    const FObjectInitializer& ObjectInitializer)
+    : Super(ObjectInitializer)
+{
+    NodeName = TEXT("SDT Pursuit Target");
+    Interval = 0.2f;
+    RandomDeviation = 0.05f;
+    bCallTickOnSearchStart = true; // have a target before the MoveTo below starts
+    INIT_SERVICE_NODE_NOTIFY_FLAGS();
+}
+
+void UBTService_SDTPursuitTarget::TickNode(
+    UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(UBTService_SDTPursuitTarget_TickNode);
+
+    Super::TickNode(OwnerComp, NodeMemory, DeltaSeconds);
+
+    const ASDTAIController* controller = Cast<ASDTAIController>(OwnerComp.GetAIOwner());
+    APawn* agent = controller ? controller->GetPawn() : nullptr;
+    UBlackboardComponent* blackboard = OwnerComp.GetBlackboardComponent();
+    UWorld* world = OwnerComp.GetWorld();
+    if (!agent || !blackboard || !world)
+    {
+        return;
+    }
+
+    const USDTChaseGroupSubsystem* Group = world->GetSubsystem<USDTChaseGroupSubsystem>();
+    const TOptional<FVector> objective = Group ? Group->GetGroupObjective(*controller) : TOptional<FVector>();
+    if (!objective.IsSet())
+    {
+        return;
+    }
+
+    // Never leave the MoveTo without a target while the query runs.
+    if (!blackboard->IsVectorValueSet(SDTBlackboardKeys::PursuitTarget))
+    {
+        blackboard->SetValueAsVector(SDTBlackboardKeys::PursuitTarget, objective.GetValue());
+    }
+
+    const USDTPursuitStrategy* strategy = GetAgentStrategy(*blackboard, *controller, Group);
+    const UEnvQuery* query = (strategy && strategy->SlotQueryOverride)
+        ? strategy->SlotQueryOverride.Get()
+        : SlotQuery.Get();
+
+    if (!query)
+    {
+        blackboard->SetValueAsVector(SDTBlackboardKeys::PursuitTarget, objective.GetValue());
+        return;
+    }
+
+    // The querier is the pawn: the SDT EQS contexts find its group from it.
+    FEnvQueryRequest request(query, agent);
+    request.Execute(EEnvQueryRunMode::SingleResult, FQueryFinishedSignature::CreateWeakLambda(
+        blackboard,
+        [blackboard, fallback = objective.GetValue()](TSharedPtr<FEnvQueryResult> result)
+        {
+            // The chase may have ended while the query ran.
+            if (blackboard->GetValueAsEnum(SDTBlackboardKeys::GroupMode) != static_cast<uint8>(ESDTGroupMode::Chase))
+            {
+                return;
+            }
+
+            const bool found = result.IsValid() && result->IsSuccessful() && result->Items.Num() > 0;
+            blackboard->SetValueAsVector(SDTBlackboardKeys::PursuitTarget,
+                found ? result->GetItemAsLocation(0) : fallback);
+        }));
 }
 
 UBTTask_SDTRegisterWithChaseGroup::UBTTask_SDTRegisterWithChaseGroup()
@@ -256,19 +476,13 @@ EBTNodeResult::Type UBTTask_SDTRegisterWithChaseGroup::ExecuteTask(
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(UBTTask_SDTRegisterWithChaseGroup_ExecuteTask);
 
-    AAIController* Controller = OwnerComp.GetAIOwner();
-    UWorld* World = OwnerComp.GetWorld();
-    if (!Controller || !Controller->GetPawn() || !World)
+    ASDTAIController* Controller = Cast<ASDTAIController>(OwnerComp.GetAIOwner());
+    if (!Controller || !Controller->GetPawn())
     {
         return EBTNodeResult::Failed;
     }
 
-    USDTChaseGroupSubsystem* Group = World->GetSubsystem<USDTChaseGroupSubsystem>();
-    if (!Group)
-    {
-        return EBTNodeResult::Failed;
-    }
-
-    Group->RegisterAgent(*Controller);
-    return EBTNodeResult::Succeeded;
+    return Controller->RegisterWithGroupManager()
+        ? EBTNodeResult::Succeeded
+        : EBTNodeResult::Failed;
 }

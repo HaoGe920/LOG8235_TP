@@ -50,10 +50,13 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
     // Only AI inside the player's debug circle draw debug visuals.
     const bool bDrawDebugForThisAI = IsInsidePlayerDebugCircle(GetWorld(), CurrentLocation);
 
-    if (bDrawDebugForThisAI)
-    {
-        DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), FString::SanitizeFloat(m_JumpProgressRatio), GetOwner()->GetParentActor(), FColor::Red, 0.f, false);
-    }
+    // Disabled for frame rate: drawn every frame for every moving agent in the
+    // debug circle (not only while jumping), and stacked at the world origin
+    // because the controller has no parent actor.
+    //if (bDrawDebugForThisAI)
+    //{
+    //    DrawDebugString(GetWorld(), FVector(0.f, 0.f, 10.f), FString::SanitizeFloat(m_JumpProgressRatio), GetOwner()->GetParentActor(), FColor::Red, 0.f, false);
+    //}
 
     if (SDTUtils::HasJumpFlag(SegmentStart))
     {
@@ -62,7 +65,8 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
         {
             if (controller->InAir)
             {
-                m_JumpProgressRatio += DeltaTime;
+                // Clamped: past 1 the lerp would extrapolate beyond the landing point.
+                m_JumpProgressRatio = FMath::Min(m_JumpProgressRatio + DeltaTime, 1.f);
                 FVector JumpOffset = FVector(0.f, 0.f, 0.f);
 
                 FVector nextLocation = FMath::Lerp(SegmentStart.Location, CurrentTarget, m_JumpProgressRatio);
@@ -77,7 +81,10 @@ void USDTPathFollowingComponent::FollowPathSegment(float DeltaTime)
 
                 if (bDrawDebugForThisAI)
                 {
-                    DrawDebugSphere(GetWorld(), nextLocation, 10.f, 8, FColor::Red, false, 5.f);
+                    // Box (12 lines) rather than a sphere (~128 lines), with a one-frame
+                    // lifetime: a 5 s lifetime piled up lines for every jumping agent
+                    // and forced a full line-batch rebuild every frame.
+                    DrawDebugBox(GetWorld(), nextLocation, FVector(10.f), FColor::Red, false, 0.f);
                 }
             }
             else

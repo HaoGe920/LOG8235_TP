@@ -48,15 +48,18 @@ void ASoftDesignTrainingCharacter::OnBeginOverlap(UPrimitiveComponent* Overlappe
 
 void ASoftDesignTrainingCharacter::Die()
 {
-    if (USDTChaseGroupSubsystem* Group =
-        GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
-    {
-        Group->OnPlayerDeath(GetWorld()->GetTimeSeconds());
-    }
+    // Player death is reported by ASoftDesignTrainingMainCharacter::Die.
+    // Here, only agents: they respawn at their start point and may hand over
+    // the leadership of their group.
     SetActorLocation(m_StartingPosition);
 
     if (ASDTAIController* controller = Cast<ASDTAIController>(GetController()))
     {
+        if (USDTChaseGroupSubsystem* Group =
+            GetWorld()->GetSubsystem<USDTChaseGroupSubsystem>())
+        {
+            Group->OnAgentDied(*controller);
+        }
         controller->AIStateInterrupted();
     }
 }

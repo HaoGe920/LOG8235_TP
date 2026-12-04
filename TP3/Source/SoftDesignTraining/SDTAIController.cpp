@@ -11,7 +11,12 @@
 #include "SDTUtils.h"
 #include "EngineUtils.h"
 #include "BehaviorTree/BehaviorTree.h"
+#include "BehaviorTree/BlackboardComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "GameFramework/Character.h"
+#include "SDTBlackboardKeys.h"
 #include "SDTChaseGroupSubsystem.h"
+#include "SDTPursuitStrategy.h"
 #include "SoftDesignTrainingMainCharacter.h"
 
 // Throttle the expensive detection sweep. Stagger across AI so load is spread.
@@ -65,7 +70,7 @@ void ASDTAIController::Tick(float DeltaSeconds)
 
     Super::Tick(DeltaSeconds);
 
-    if (!bDrawChaseGroup)
+    if (!bDrawChaseGroup && !bDrawPursuitRole)
     {
         return;
     }
@@ -77,6 +82,20 @@ void ASDTAIController::Tick(float DeltaSeconds)
         return;
     }
 
+    const FVector marker = agent->GetActorLocation() + FVector(0.f, 0.f, 130.f);
+
+    // Pursuit role: small box in the role's ghost color (12 lines, vs ~128 for a sphere).
+    if (bDrawPursuitRole && m_bPursuitRoleAssigned)
+    {
+        DrawDebugBox(world, marker, FVector(15.f), GetPursuitRoleColor(PursuitRole),
+            /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 2.f);
+    }
+
+    if (!bDrawChaseGroup)
+    {
+        return;
+    }
+
     // Cached subsystem pointer (resolved lazily; cheap after first hit).
     if (!CachedChaseGroupSubsystem.IsValid())
     {
@@ -84,13 +103,46 @@ void ASDTAIController::Tick(float DeltaSeconds)
     }
 
     const USDTChaseGroupSubsystem* group = CachedChaseGroupSubsystem.Get();
-
-    if (group && group->IsMember(*this))
+    if (!group || !group->IsLeader(*this))
     {
-        const FVector marker = agent->GetActorLocation() + FVector(0.f, 0.f, 130.f);
-        DrawDebugSphere(world, marker, 18.f, 8, FColor::Orange,
-            /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 2.f);
+        return;
     }
+
+    // Group leader: white box around the role marker
+    // (white, so it does not clash with the orange distance-keeper role).
+    DrawDebugBox(world, marker, FVector(26.f), FColor::White,
+        /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 1.f);
+
+    // The leader also draws its group's objective while the team chases
+    // (one draw per group, not per agent): a single screen-space point.
+    if (const TOptional<FVector> objective = group->GetGroupObjective(*this))
+    {
+        const FColor color = GetPursuitRoleColor(PursuitRole);
+        DrawDebugPoint(world, objective.GetValue(), /*Size=*/16.f, color,
+            /*bPersistentLines=*/false, /*LifeTime=*/0.f);
+        DrawDebugLine(world, marker, objective.GetValue(), color,
+            /*bPersistentLines=*/false, /*LifeTime=*/0.f, 0, 1.f);
+    }
+}
+
+bool ASDTAIController::RegisterWithGroupManager()
+{
+    UWorld* world = GetWorld();
+    if (!CachedChaseGroupSubsystem.IsValid() && world)
+    {
+        CachedChaseGroupSubsystem = world->GetSubsystem<USDTChaseGroupSubsystem>();
+    }
+
+    USDTChaseGroupSubsystem* group = CachedChaseGroupSubsystem.Get();
+    if (!group)
+    {
+        return false;
+    }
+
+    // Idempotent: the role is handed out the first time only and kept for good.
+    PursuitRole = group->RegisterAgent(*this);
+    m_bPursuitRoleAssigned = true;
+    return true;
 }
 
 void ASDTAIController::OnPossess(APawn* InPawn)
@@ -104,18 +156,23 @@ void ASDTAIController::OnPossess(APawn* InPawn)
     {
         CachedChaseGroupSubsystem = world->GetSubsystem<USDTChaseGroupSubsystem>();
         CachedPlayerCharacter = UGameplayStatics::GetPlayerCharacter(world, 0);
+    }
 
-        // Initial join: guarantees the very first sighting ReportPlayerSeen call
-        // succeeds (the group's ReportPlayerSeen only updates state for members).
-        // Branch [2] of the behavior tree re-registers on chase entry, which is
-        // what recovers membership after a DissolveGroup (power-up / player death
-        // / lost-sight). RegisterAgent is idempotent, so these two paths do not
-        // conflict.
-        if (USDTChaseGroupSubsystem* Group = CachedChaseGroupSubsystem.Get())
+    // Cheaper animation when the agent is not rendered. Not OnlyTickPoseWhenRendered:
+    // the jump depends on anim notifies, which would never fire offscreen.
+    if (bReduceOffscreenAnimation)
+    {
+        if (const ACharacter* character = Cast<ACharacter>(InPawn))
         {
-            Group->RegisterAgent(*this);
+            if (USkeletalMeshComponent* mesh = character->GetMesh())
+            {
+                mesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPose;
+            }
         }
     }
+
+    // Join the group of our role (role assigned in rotation by the group manager).
+    RegisterWithGroupManager();
 
     // Populate cached collectible / flee-location lists once (they are static level actors).
     RefreshCachedLevelActors();
@@ -123,6 +180,16 @@ void ASDTAIController::OnPossess(APawn* InPawn)
     if (AgentBehaviorTree)
     {
         RunBehaviorTree(AgentBehaviorTree);
+    }
+
+    // Associate the group's strategy with this agent through the blackboard,
+    // so the behavior tree nodes can read it (key "PursuitStrategy").
+    if (UBlackboardComponent* blackboard = GetBlackboardComponent())
+    {
+        if (const USDTChaseGroupSubsystem* group = CachedChaseGroupSubsystem.Get())
+        {
+            blackboard->SetValueAsObject(SDTBlackboardKeys::PursuitStrategy, group->GetStrategy(PursuitRole));
+        }
     }
 }
 
