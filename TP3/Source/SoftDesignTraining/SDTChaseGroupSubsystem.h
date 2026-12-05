@@ -80,6 +80,15 @@ public:
     // one group at a time (staggered).
     float ObjectiveUpdateInterval = 0.2f;
 
+    // After the player dies, the team cannot chase for this long, in seconds
+    // (it collects). A power-up still puts the team in Flee.
+    float PlayerDeathCooldown = 3.f;
+
+    bool IsInDeathCooldown(float Now) const
+    {
+        return LastPlayerDeathTime >= 0.f && Now - LastPlayerDeathTime < PlayerDeathCooldown;
+    }
+
 private:
     FSDTPursuitGroup* FindGroup(const ASDTAIController& Controller);
     const FSDTPursuitGroup* FindGroup(const ASDTAIController& Controller) const;

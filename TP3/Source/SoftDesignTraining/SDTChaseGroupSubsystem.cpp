@@ -13,19 +13,23 @@
 
 namespace
 {
-    const TCHAR* GroupModeName(ESDTGroupMode Mode)
+    const TCHAR *GroupModeName(ESDTGroupMode Mode)
     {
         switch (Mode)
         {
-        case ESDTGroupMode::Scatter: return TEXT("Scatter");
-        case ESDTGroupMode::Chase:   return TEXT("Chase");
-        case ESDTGroupMode::Flee:    return TEXT("Flee");
-        default:                     return TEXT("?");
+        case ESDTGroupMode::Scatter:
+            return TEXT("Scatter");
+        case ESDTGroupMode::Chase:
+            return TEXT("Chase");
+        case ESDTGroupMode::Flee:
+            return TEXT("Flee");
+        default:
+            return TEXT("?");
         }
     }
 }
 
-void USDTChaseGroupSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+void USDTChaseGroupSubsystem::Initialize(FSubsystemCollectionBase &Collection)
 {
     Super::Initialize(Collection);
 
@@ -34,16 +38,25 @@ void USDTChaseGroupSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
     for (int32 i = 0; i < RoleCount; ++i)
     {
-        FSDTPursuitGroup& Group = Groups[i];
+        FSDTPursuitGroup &Group = Groups[i];
         Group.Role = static_cast<ESDTPursuitRole>(i);
 
         switch (Group.Role)
         {
-        case ESDTPursuitRole::Direct:         Group.Strategy = NewObject<USDTDirectStrategy>(this);         break;
-        case ESDTPursuitRole::Predictive:     Group.Strategy = NewObject<USDTPredictiveStrategy>(this);     break;
-        case ESDTPursuitRole::Flanker:        Group.Strategy = NewObject<USDTFlankerStrategy>(this);        break;
-        case ESDTPursuitRole::DistanceKeeper: Group.Strategy = NewObject<USDTDistanceKeeperStrategy>(this); break;
-        default: break;
+        case ESDTPursuitRole::Direct:
+            Group.Strategy = NewObject<USDTDirectStrategy>(this);
+            break;
+        case ESDTPursuitRole::Predictive:
+            Group.Strategy = NewObject<USDTPredictiveStrategy>(this);
+            break;
+        case ESDTPursuitRole::Flanker:
+            Group.Strategy = NewObject<USDTFlankerStrategy>(this);
+            break;
+        case ESDTPursuitRole::DistanceKeeper:
+            Group.Strategy = NewObject<USDTDistanceKeeperStrategy>(this);
+            break;
+        default:
+            break;
         }
     }
 }
@@ -63,7 +76,7 @@ void USDTChaseGroupSubsystem::Tick(float DeltaTime)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(USDTChaseGroupSubsystem_Tick);
 
-    const UWorld* World = GetWorld();
+    const UWorld *World = GetWorld();
     if (!World)
     {
         return;
@@ -90,9 +103,9 @@ void USDTChaseGroupSubsystem::Tick(float DeltaTime)
     }
 }
 
-ESDTPursuitRole USDTChaseGroupSubsystem::RegisterAgent(ASDTAIController& Controller)
+ESDTPursuitRole USDTChaseGroupSubsystem::RegisterAgent(ASDTAIController &Controller)
 {
-    if (const FSDTPursuitGroup* Existing = FindGroup(Controller))
+    if (const FSDTPursuitGroup *Existing = FindGroup(Controller))
     {
         return Existing->Role;
     }
@@ -101,7 +114,7 @@ ESDTPursuitRole USDTChaseGroupSubsystem::RegisterAgent(ASDTAIController& Control
     const ESDTPursuitRole Role = static_cast<ESDTPursuitRole>(NextPursuitRoleIndex % RoleCount);
     ++NextPursuitRoleIndex;
 
-    FSDTPursuitGroup& Group = Groups[static_cast<int32>(Role)];
+    FSDTPursuitGroup &Group = Groups[static_cast<int32>(Role)];
     Group.Members.Add(&Controller);
     if (!Group.Leader.IsValid())
     {
@@ -109,14 +122,21 @@ ESDTPursuitRole USDTChaseGroupSubsystem::RegisterAgent(ASDTAIController& Control
     }
 
     UE_LOG(LogTemp, Log, TEXT("TP3 Groupe | %s inscrit, role %s%s"),
-        *Controller.GetName(), *UEnum::GetValueAsString(Role),
-        Group.Leader.Get() == &Controller ? TEXT(" (chef)") : TEXT(""));
+           *Controller.GetName(), *UEnum::GetValueAsString(Role),
+           Group.Leader.Get() == &Controller ? TEXT(" (chef)") : TEXT(""));
 
     return Role;
 }
 
-void USDTChaseGroupSubsystem::ReportPlayerSeen(const FVector& Location, const FVector& Velocity, float Now)
+void USDTChaseGroupSubsystem::ReportPlayerSeen(const FVector &Location, const FVector &Velocity, float Now)
 {
+    // Discarded, not deferred: a sighting during the cooldown must not start
+    // a chase the moment it ends. The chase needs a fresh sighting after it.
+    if (IsInDeathCooldown(Now))
+    {
+        return;
+    }
+
     LastKnownPlayerLocation = Location;
     LastKnownPlayerVelocity = Velocity;
     LastSightingTime = Now;
@@ -132,9 +152,9 @@ void USDTChaseGroupSubsystem::OnPlayerDeath(float Now)
     UpdateMode(Now);
 }
 
-void USDTChaseGroupSubsystem::OnAgentDied(ASDTAIController& Controller)
+void USDTChaseGroupSubsystem::OnAgentDied(ASDTAIController &Controller)
 {
-    FSDTPursuitGroup* Group = FindGroup(Controller);
+    FSDTPursuitGroup *Group = FindGroup(Controller);
     if (!Group || Group->Leader.Get() != &Controller)
     {
         return;
@@ -145,13 +165,13 @@ void USDTChaseGroupSubsystem::OnAgentDied(ASDTAIController& Controller)
     ElectLeader(*Group, &Controller);
 
     UE_LOG(LogTemp, Log, TEXT("TP3 Groupe | chef %s mort, nouveau chef %s"),
-        *Controller.GetName(),
-        Group->Leader.IsValid() ? *Group->Leader->GetName() : TEXT("aucun"));
+           *Controller.GetName(),
+           Group->Leader.IsValid() ? *Group->Leader->GetName() : TEXT("aucun"));
 
     // The flanker's objective depends on the Direct leader: refresh now, not in 0.2 s.
     if (Mode == ESDTGroupMode::Chase)
     {
-        if (const UWorld* World = GetWorld())
+        if (const UWorld *World = GetWorld())
         {
             UpdateAllObjectives(World->GetTimeSeconds());
         }
@@ -160,7 +180,7 @@ void USDTChaseGroupSubsystem::OnAgentDied(ASDTAIController& Controller)
 
 TOptional<FVector> USDTChaseGroupSubsystem::GetLastKnownPlayerLocation() const
 {
-    const UWorld* World = GetWorld();
+    const UWorld *World = GetWorld();
     if (World && HasRecentSighting(World->GetTimeSeconds()))
     {
         return LastKnownPlayerLocation;
@@ -168,9 +188,9 @@ TOptional<FVector> USDTChaseGroupSubsystem::GetLastKnownPlayerLocation() const
     return {};
 }
 
-TOptional<FVector> USDTChaseGroupSubsystem::GetGroupObjective(const ASDTAIController& Controller) const
+TOptional<FVector> USDTChaseGroupSubsystem::GetGroupObjective(const ASDTAIController &Controller) const
 {
-    const FSDTPursuitGroup* Group = FindGroup(Controller);
+    const FSDTPursuitGroup *Group = FindGroup(Controller);
     if (Mode == ESDTGroupMode::Chase && Group && Group->bHasObjective)
     {
         return Group->Objective;
@@ -178,36 +198,36 @@ TOptional<FVector> USDTChaseGroupSubsystem::GetGroupObjective(const ASDTAIContro
     return {};
 }
 
-USDTPursuitStrategy* USDTChaseGroupSubsystem::GetStrategy(ESDTPursuitRole Role) const
+USDTPursuitStrategy *USDTChaseGroupSubsystem::GetStrategy(ESDTPursuitRole Role) const
 {
     const int32 Index = static_cast<int32>(Role);
     return Groups.IsValidIndex(Index) ? Groups[Index].Strategy.Get() : nullptr;
 }
 
-bool USDTChaseGroupSubsystem::IsLeader(const ASDTAIController& Controller) const
+bool USDTChaseGroupSubsystem::IsLeader(const ASDTAIController &Controller) const
 {
-    const FSDTPursuitGroup* Group = FindGroup(Controller);
+    const FSDTPursuitGroup *Group = FindGroup(Controller);
     return Group && Group->Leader.Get() == &Controller;
 }
 
 void USDTChaseGroupSubsystem::GetGroupMateDestinations(
-    const ASDTAIController& Controller, TArray<FVector>& OutPoints) const
+    const ASDTAIController &Controller, TArray<FVector> &OutPoints) const
 {
-    const FSDTPursuitGroup* Group = FindGroup(Controller);
+    const FSDTPursuitGroup *Group = FindGroup(Controller);
     if (!Group)
     {
         return;
     }
 
-    for (const TWeakObjectPtr<ASDTAIController>& WeakMate : Group->Members)
+    for (const TWeakObjectPtr<ASDTAIController> &WeakMate : Group->Members)
     {
-        const ASDTAIController* Mate = WeakMate.Get();
+        const ASDTAIController *Mate = WeakMate.Get();
         if (!Mate || Mate == &Controller || !Mate->GetPawn())
         {
             continue;
         }
 
-        const UBlackboardComponent* Blackboard = Mate->GetBlackboardComponent();
+        const UBlackboardComponent *Blackboard = Mate->GetBlackboardComponent();
         if (Blackboard && Blackboard->IsVectorValueSet(SDTBlackboardKeys::PursuitTarget))
         {
             OutPoints.Add(Blackboard->GetValueAsVector(SDTBlackboardKeys::PursuitTarget));
@@ -219,13 +239,13 @@ void USDTChaseGroupSubsystem::GetGroupMateDestinations(
     }
 }
 
-FSDTPursuitGroup* USDTChaseGroupSubsystem::FindGroup(const ASDTAIController& Controller)
+FSDTPursuitGroup *USDTChaseGroupSubsystem::FindGroup(const ASDTAIController &Controller)
 {
-    return const_cast<FSDTPursuitGroup*>(
-        static_cast<const USDTChaseGroupSubsystem*>(this)->FindGroup(Controller));
+    return const_cast<FSDTPursuitGroup *>(
+        static_cast<const USDTChaseGroupSubsystem *>(this)->FindGroup(Controller));
 }
 
-const FSDTPursuitGroup* USDTChaseGroupSubsystem::FindGroup(const ASDTAIController& Controller) const
+const FSDTPursuitGroup *USDTChaseGroupSubsystem::FindGroup(const ASDTAIController &Controller) const
 {
     // O(1): the controller flags itself as assigned only after RegisterAgent added
     // it to the group of its role, so no membership scan is needed. (The scan ran
@@ -241,9 +261,7 @@ const FSDTPursuitGroup* USDTChaseGroupSubsystem::FindGroup(const ASDTAIControlle
 
 bool USDTChaseGroupSubsystem::HasRecentSighting(float Now) const
 {
-    return LastKnownPlayerLocation.IsSet()
-        && LastSightingTime > LastPlayerDeathTime
-        && Now - LastSightingTime <= PlayerMemoryDuration;
+    return LastKnownPlayerLocation.IsSet() && LastSightingTime > LastPlayerDeathTime && Now - LastSightingTime <= PlayerMemoryDuration;
 }
 
 void USDTChaseGroupSubsystem::UpdateMode(float Now)
@@ -253,7 +271,7 @@ void USDTChaseGroupSubsystem::UpdateMode(float Now)
     {
         NewMode = ESDTGroupMode::Flee;
     }
-    else if (HasRecentSighting(Now))
+    else if (!IsInDeathCooldown(Now) && HasRecentSighting(Now))
     {
         NewMode = ESDTGroupMode::Chase;
     }
@@ -274,14 +292,14 @@ void USDTChaseGroupSubsystem::UpdateMode(float Now)
     }
     else
     {
-        for (FSDTPursuitGroup& Group : Groups)
+        for (FSDTPursuitGroup &Group : Groups)
         {
             Group.bHasObjective = false;
         }
     }
 }
 
-void USDTChaseGroupSubsystem::ForgetPlayer(const TCHAR* Reason)
+void USDTChaseGroupSubsystem::ForgetPlayer(const TCHAR *Reason)
 {
     UE_LOG(LogTemp, Log, TEXT("TP3 Groupe | position du joueur oubliee (%s)"), Reason);
     LastKnownPlayerLocation.Reset();
@@ -291,20 +309,18 @@ void USDTChaseGroupSubsystem::ForgetPlayer(const TCHAR* Reason)
 void USDTChaseGroupSubsystem::UpdateAllObjectives(float Now)
 {
     // Direct first: its leader is the flanker's reference.
-    for (FSDTPursuitGroup& Group : Groups)
+    for (FSDTPursuitGroup &Group : Groups)
     {
         UpdateGroupObjective(Group, Now);
     }
 }
 
-void USDTChaseGroupSubsystem::UpdateGroupObjective(FSDTPursuitGroup& Group, float Now)
+void USDTChaseGroupSubsystem::UpdateGroupObjective(FSDTPursuitGroup &Group, float Now)
 {
     TRACE_CPUPROFILER_EVENT_SCOPE(USDTChaseGroupSubsystem_UpdateGroupObjective);
 
-    Group.Members.RemoveAll([](const TWeakObjectPtr<ASDTAIController>& Member)
-        {
-            return !Member.IsValid();
-        });
+    Group.Members.RemoveAll([](const TWeakObjectPtr<ASDTAIController> &Member)
+                            { return !Member.IsValid(); });
 
     if (!Group.Leader.IsValid() || !Group.Leader->GetPawn())
     {
@@ -322,10 +338,10 @@ void USDTChaseGroupSubsystem::UpdateGroupObjective(FSDTPursuitGroup& Group, floa
     Context.PlayerVelocity = LastKnownPlayerVelocity;
     Context.SightingAge = Now - LastSightingTime;
 
-    const FSDTPursuitGroup& DirectGroup = Groups[static_cast<int32>(ESDTPursuitRole::Direct)];
-    if (const ASDTAIController* DirectLeader = DirectGroup.Leader.Get())
+    const FSDTPursuitGroup &DirectGroup = Groups[static_cast<int32>(ESDTPursuitRole::Direct)];
+    if (const ASDTAIController *DirectLeader = DirectGroup.Leader.Get())
     {
-        if (const APawn* LeaderPawn = DirectLeader->GetPawn())
+        if (const APawn *LeaderPawn = DirectLeader->GetPawn())
         {
             Context.bHasDirectLeader = true;
             Context.DirectLeaderLocation = LeaderPawn->GetActorLocation();
@@ -334,9 +350,9 @@ void USDTChaseGroupSubsystem::UpdateGroupObjective(FSDTPursuitGroup& Group, floa
 
     FVector Sum = FVector::ZeroVector;
     int32 Count = 0;
-    for (const TWeakObjectPtr<ASDTAIController>& Member : Group.Members)
+    for (const TWeakObjectPtr<ASDTAIController> &Member : Group.Members)
     {
-        if (const APawn* Pawn = Member.IsValid() ? Member->GetPawn() : nullptr)
+        if (const APawn *Pawn = Member.IsValid() ? Member->GetPawn() : nullptr)
         {
             Sum += Pawn->GetActorLocation();
             ++Count;
@@ -353,24 +369,24 @@ void USDTChaseGroupSubsystem::UpdateGroupObjective(FSDTPursuitGroup& Group, floa
     Group.bHasObjective = true;
 }
 
-void USDTChaseGroupSubsystem::ElectLeader(FSDTPursuitGroup& Group, const ASDTAIController* Excluded)
+void USDTChaseGroupSubsystem::ElectLeader(FSDTPursuitGroup &Group, const ASDTAIController *Excluded)
 {
     // Closest member to the player's last known position, otherwise the first valid one.
-    ASDTAIController* Best = nullptr;
+    ASDTAIController *Best = nullptr;
     double BestDistSq = TNumericLimits<double>::Max();
 
-    for (const TWeakObjectPtr<ASDTAIController>& WeakMember : Group.Members)
+    for (const TWeakObjectPtr<ASDTAIController> &WeakMember : Group.Members)
     {
-        ASDTAIController* Member = WeakMember.Get();
-        const APawn* Pawn = Member ? Member->GetPawn() : nullptr;
+        ASDTAIController *Member = WeakMember.Get();
+        const APawn *Pawn = Member ? Member->GetPawn() : nullptr;
         if (!Pawn || Member == Excluded)
         {
             continue;
         }
 
         const double DistSq = LastKnownPlayerLocation.IsSet()
-            ? FVector::DistSquared(Pawn->GetActorLocation(), LastKnownPlayerLocation.GetValue())
-            : 0.0;
+                                  ? FVector::DistSquared(Pawn->GetActorLocation(), LastKnownPlayerLocation.GetValue())
+                                  : 0.0;
 
         if (!Best || DistSq < BestDistSq)
         {
@@ -380,13 +396,13 @@ void USDTChaseGroupSubsystem::ElectLeader(FSDTPursuitGroup& Group, const ASDTAIC
     }
 
     // A group of one keeps its (respawned) leader.
-    Group.Leader = Best ? Best : const_cast<ASDTAIController*>(Excluded);
+    Group.Leader = Best ? Best : const_cast<ASDTAIController *>(Excluded);
 }
 
-FVector USDTChaseGroupSubsystem::ProjectObjectiveOnNavmesh(const FVector& Objective, const FVector& Fallback) const
+FVector USDTChaseGroupSubsystem::ProjectObjectiveOnNavmesh(const FVector &Objective, const FVector &Fallback) const
 {
-    UWorld* World = GetWorld();
-    UNavigationSystemV1* NavSys = World ? Cast<UNavigationSystemV1>(World->GetNavigationSystem()) : nullptr;
+    UWorld *World = GetWorld();
+    UNavigationSystemV1 *NavSys = World ? Cast<UNavigationSystemV1>(World->GetNavigationSystem()) : nullptr;
     if (!NavSys)
     {
         return Objective;
@@ -394,7 +410,7 @@ FVector USDTChaseGroupSubsystem::ProjectObjectiveOnNavmesh(const FVector& Object
 
     // Predicted points often land in walls: walk back toward the player until one projects.
     const FVector Extent(150.f, 150.f, 300.f);
-    static constexpr float Steps[] = { 1.f, 0.75f, 0.5f, 0.25f };
+    static constexpr float Steps[] = {1.f, 0.75f, 0.5f, 0.25f};
 
     for (const float Alpha : Steps)
     {
